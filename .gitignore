@@ -1,0 +1,54 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+
+# Virtual environments
+venv/
+env/
+ENV/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Data and cache
+data/*.txt
+!data/sample_documents.txt
+*.pkl
+*.index
+vector_db/
+cache/
+
+# Logs
+*.log
+
+# API keys (不要提交!)
+.env
+config_local.py
+
+# Model files
+models/
+*.pt
+*.pth
+*.bin
+
+# OS
+.DS_Store
+Thumbs.db
+__MACOSX/
+*~
+
+# Archives
+*.zip
+*.tar
+*.tar.gz
+*.rar
+
+# Accidental files
+=*
+
