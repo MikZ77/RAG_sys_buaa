@@ -19,6 +19,7 @@ ENV/
 # Data and cache
 data/*.txt
 !data/sample_documents.txt
+data/markdown_n/
 *.pkl
 *.index
 vector_db/
