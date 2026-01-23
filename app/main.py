@@ -143,9 +143,25 @@ class RAGSystem:
             包含答案和相关文档的字典
         """
         original_query = query
-        working_query = (
-            self.query_rewriter.rewrite(query) if (self.use_llm_components and config.ENABLE_GENERATIVE_RAG) else query
-        )
+        # 查询重写：如果启用，尝试优化查询；如果重写失败或结果无效，使用原查询
+        if self.use_llm_components and config.ENABLE_GENERATIVE_RAG:
+            try:
+                rewritten = self.query_rewriter.rewrite(query)
+                # 验证重写后的查询是否有效（不能为空，不能只是解释性文本）
+                if rewritten and len(rewritten.strip()) >= 3 and rewritten.strip() != query.strip():
+                    # 如果重写后的查询与原查询差异太大，可能丢失了语义，使用原查询
+                    # 简单检查：如果重写后的查询长度小于原查询的50%，可能有问题
+                    if len(rewritten.strip()) >= len(query.strip()) * 0.5:
+                        working_query = rewritten
+                    else:
+                        working_query = query  # 重写后太短，可能丢失信息，使用原查询
+                else:
+                    working_query = query  # 重写失败，使用原查询
+            except Exception as e:
+                # 重写出错，使用原查询
+                working_query = query
+        else:
+            working_query = query
         used_queries = [working_query]
         iteration_results = []
 

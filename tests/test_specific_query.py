@@ -29,7 +29,7 @@ def test_query():
         if stats['total_documents'] == 0:
             print("\n❌ 向量数据库为空！")
             print("   需要先索引文档:")
-            print("   python index_markdown.py --dir data/markdown")
+            print("   python index_markdown.py --dir data/markdown_n")
             return
         
         # 2. 测试embedding

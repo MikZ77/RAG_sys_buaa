@@ -72,7 +72,22 @@ class LLMClient:
             base_url = self.settings.api_base or config.CUSTOM_LLM_API_BASE
             if not base_url:
                 raise ValueError("缺少CUSTOM_LLM_API_BASE，无法初始化自定义LLM客户端")
-            self.client = OpenAI(api_key=api_key, base_url=base_url.rstrip("/"))
+            # 对于custom provider，不使用OpenAI SDK，而是使用requests直接调用API
+            # 这样可以避免OpenAI SDK的base_url处理问题，与enhance_mineru_output.py保持一致
+            # 存储API配置，供chat方法使用
+            self.api_key = api_key
+            # 确保base_url格式正确：统一处理逻辑
+            base_url = base_url.rstrip("/")
+            # 如果base_url是 https://api.gpt.ge，添加 /v1
+            if base_url == "https://api.gpt.ge" or base_url.endswith("api.gpt.ge/"):
+                base_url = "https://api.gpt.ge/v1"
+            # 确保base_url以/v1结尾
+            elif not base_url.endswith("/v1"):
+                if "api.gpt.ge" in base_url and "/v1" not in base_url:
+                    base_url = base_url.rstrip("/") + "/v1"
+            self.base_url = base_url
+            # 不创建OpenAI客户端，避免SDK的base_url处理问题
+            self.client = None
         elif self.provider == "local":
             if not HAS_LOCAL_LLM:
                 raise ValueError("本地LLM模块未安装，请安装transformers和torch")
@@ -116,7 +131,7 @@ class LLMClient:
                 **kwargs,
             )
         
-        if self.provider in {"openai", "custom"}:
+        if self.provider == "openai":
             response = self.client.chat.completions.create(
                 model=self.model,
                 messages=messages,
@@ -128,6 +143,145 @@ class LLMClient:
                 "content": response.choices[0].message.content.strip(),
                 "raw": response,
             }
+        
+        if self.provider == "custom":
+            # 对于custom provider，使用requests直接调用API，避免OpenAI SDK的base_url处理问题
+            # 这样可以与enhance_mineru_output.py中的方式保持一致
+            import requests
+            # 使用初始化时存储的API配置
+            api_key = getattr(self, 'api_key', None) or self.settings.api_key or config.CUSTOM_LLM_API_KEY
+            # 获取base_url，优先使用初始化时存储的值
+            stored_base_url = getattr(self, 'base_url', None)
+            settings_base_url = self.settings.api_base
+            config_base_url = config.CUSTOM_LLM_API_BASE
+            base_url = stored_base_url or settings_base_url or config_base_url
+            
+            # 调试信息：记录所有base_url来源
+            if not base_url:
+                raise ValueError(
+                    f"base_url未设置！\n"
+                    f"  stored_base_url: {stored_base_url}\n"
+                    f"  settings_base_url: {settings_base_url}\n"
+                    f"  config_base_url: {config_base_url}"
+                )
+            
+            # 确保不会使用OpenAI SDK
+            if self.client is not None:
+                raise RuntimeError("Custom provider不应该有OpenAI客户端，请检查初始化代码")
+            
+            # 根据API文档：https://api-gpt-ge.apifox.cn/381349186e0
+            # 使用Gemini原生格式：/v1beta/models/{model}:generateContent
+            # server是 https://api.gpt.ge
+            base_url = "https://api.gpt.ge"
+            model = self.model
+            url = f"{base_url}/v1beta/models/{model}:generateContent"
+            
+            # 转换OpenAI格式的messages为Gemini原生格式
+            # OpenAI格式: [{"role": "system", "content": "..."}, {"role": "user", "content": "..."}]
+            # Gemini格式: {"contents": [{"role": "user", "parts": [{"text": "..."}]}]}
+            contents = []
+            system_prompt = ""
+            
+            for msg in messages:
+                role = msg.get("role", "user")
+                content = msg.get("content", "")
+                
+                if role == "system":
+                    # Gemini没有system角色，需要合并到第一个user消息中
+                    system_prompt = content
+                elif role == "user":
+                    # 如果有system prompt，合并到user消息中
+                    if system_prompt:
+                        full_content = f"{system_prompt}\n\n{content}"
+                        system_prompt = ""  # 只使用一次
+                    else:
+                        full_content = content
+                    
+                    contents.append({
+                        "role": "user",
+                        "parts": [{"text": full_content}]
+                    })
+                elif role == "assistant":
+                    contents.append({
+                        "role": "assistant",
+                        "parts": [{"text": content}]
+                    })
+            
+            # 如果还有未使用的system prompt，添加到第一个消息
+            if system_prompt and contents:
+                if contents[0]["role"] == "user":
+                    first_text = contents[0]["parts"][0]["text"]
+                    contents[0]["parts"][0]["text"] = f"{system_prompt}\n\n{first_text}"
+            
+            # 构建Gemini原生格式的请求体
+            payload = {
+                "contents": contents
+            }
+            
+            # 添加可选参数到generationConfig（根据Gemini API文档）
+            generation_config = {}
+            if temperature is not None:
+                generation_config["temperature"] = temperature
+            if max_tokens is not None:
+                generation_config["maxOutputTokens"] = max_tokens
+            
+            # 如果有generationConfig参数，添加到payload
+            if generation_config:
+                payload["generationConfig"] = generation_config
+            
+            headers = {
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json"
+            }
+            
+            try:
+                response = requests.post(url, json=payload, headers=headers, timeout=120)
+                response.raise_for_status()
+                result = response.json()
+                
+                # 解析Gemini原生格式的响应
+                # Gemini原生响应格式：{"candidates": [{"content": {"parts": [{"text": "..."}]}}]}
+                content = ""
+                if "candidates" in result and len(result["candidates"]) > 0:
+                    candidate = result["candidates"][0]
+                    if "content" in candidate and "parts" in candidate["content"]:
+                        parts = candidate["content"]["parts"]
+                        # 合并所有parts中的text内容（可能有多个parts）
+                        text_parts = []
+                        for part in parts:
+                            if "text" in part:
+                                text_parts.append(part["text"])
+                        if text_parts:
+                            content = " ".join(text_parts).strip()
+                elif "choices" in result and len(result["choices"]) > 0:
+                    # 兼容OpenAI格式的响应
+                    content = result["choices"][0].get("message", {}).get("content", "").strip()
+                else:
+                    # 如果响应格式不同，尝试其他字段
+                    content = str(result).strip()
+                
+                if not content:
+                    raise ValueError(f"无法从响应中提取内容。响应格式: {list(result.keys())}")
+                
+                return {
+                    "content": content,
+                    "raw": result,
+                }
+            except Exception as e:
+                # 提供更详细的错误信息
+                error_msg = f"Custom API调用失败: {e}"
+                if hasattr(e, 'response'):
+                    if hasattr(e.response, 'url'):
+                        error_msg += f"\n请求URL: {e.response.url}"
+                    if hasattr(e.response, 'text'):
+                        try:
+                            error_detail = e.response.json()
+                            error_msg += f"\n错误详情: {error_detail}"
+                        except:
+                            error_msg += f"\n响应内容: {e.response.text[:200]}"
+                error_msg += f"\n构建的URL: {url}"
+                error_msg += f"\n模型: {model}"
+                raise RuntimeError(error_msg) from e
 
         if self.provider == "anthropic":
             response = self.client.messages.create(

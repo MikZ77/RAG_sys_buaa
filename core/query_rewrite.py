@@ -51,14 +51,36 @@ class QueryRewriter:
             messages=[
                 {
                     "role": "system",
-                    "content": "你是一个专业的查询改写助手，目标是生成更易检索的短查询。",
+                    "content": "你是一个专业的查询改写助手。直接输出改写后的查询，不要有任何解释、说明或前缀。只输出查询内容本身。",
                 },
                 {"role": "user", "content": prompt},
             ],
             temperature=0.3,
             max_tokens=200,
         )
-        return response["content"]
+        rewritten_query = response["content"].strip()
+        
+        # 清理可能的解释性前缀
+        # 移除常见的解释性开头
+        prefixes_to_remove = [
+            "为了获得更精准的检索结果，",
+            "为了获得更精准的搜索结果，",
+            "为了获得更精准的检索结果",
+            "为了获得更精准的搜索结果",
+            "改写后的查询：",
+            "改写后的查询是：",
+            "改写为：",
+            "改写为：",
+        ]
+        for prefix in prefixes_to_remove:
+            if rewritten_query.startswith(prefix):
+                rewritten_query = rewritten_query[len(prefix):].strip()
+        
+        # 如果结果为空或太短，返回原查询
+        if not rewritten_query or len(rewritten_query) < 3:
+            return query.strip()
+        
+        return rewritten_query
 
     def rewrite_with_context(
         self,
@@ -86,14 +108,32 @@ class QueryRewriter:
             messages=[
                 {
                     "role": "system",
-                    "content": "输出单行检索查询。不要解释，不要包含引号。",
+                    "content": "你是一个检索工程师。直接输出新的检索查询，不要有任何解释、说明或前缀。只输出查询内容本身，不要包含引号。",
                 },
                 {"role": "user", "content": prompt},
             ],
             temperature=0.2,
             max_tokens=200,
         )
-        return response["content"].strip().strip('"').strip("'")
+        new_query = response["content"].strip().strip('"').strip("'")
+        
+        # 清理可能的解释性前缀
+        prefixes_to_remove = [
+            "为了获得更精准的检索结果，",
+            "为了获得更精准的搜索结果，",
+            "新的检索查询：",
+            "新的检索查询是：",
+            "生成的新查询：",
+        ]
+        for prefix in prefixes_to_remove:
+            if new_query.startswith(prefix):
+                new_query = new_query[len(prefix):].strip()
+        
+        # 如果结果为空或太短，返回当前查询
+        if not new_query or len(new_query) < 3:
+            return current_query.strip()
+        
+        return new_query
     
     def _build_prompt(self, query: str, context: Dict = None) -> str:
         """

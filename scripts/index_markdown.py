@@ -60,9 +60,9 @@ def index_markdown_file(md_path: str, source_name: str = None):
 
 
 def index_markdown_directory(md_dir: str = None, pattern: str = "*.md"):
-    """批量索引markdown目录"""
+    """批量索引markdown目录（支持嵌套目录结构）"""
     if md_dir is None:
-        md_dir = os.path.join(config.DATA_PATH, "markdown")
+        md_dir = os.path.join(config.DATA_PATH, "markdown_n")
     
     md_dir = Path(md_dir)
     
@@ -73,7 +73,8 @@ def index_markdown_directory(md_dir: str = None, pattern: str = "*.md"):
     print(f"正在索引目录: {md_dir}")
     print(f"文件模式: {pattern}\n")
     
-    md_files = list(md_dir.glob(pattern))
+    # 递归查找所有markdown文件（支持嵌套目录结构，如 markdown_n/文件名/auto/文件名.md）
+    md_files = list(md_dir.rglob(pattern))
     
     if not md_files:
         print(f"⚠️  未找到匹配的文件")
@@ -97,7 +98,7 @@ def main():
     
     parser = argparse.ArgumentParser(description='索引markdown文件到向量数据库')
     parser.add_argument('--file', type=str, help='单个markdown文件路径')
-    parser.add_argument('--dir', type=str, help='markdown目录路径（默认: data/markdown）')
+    parser.add_argument('--dir', type=str, help='markdown目录路径（默认: data/markdown_n）')
     parser.add_argument('--pattern', type=str, default='*.md', help='文件匹配模式（默认: *.md）')
     parser.add_argument('--source', type=str, help='指定来源名称（可选）')
     

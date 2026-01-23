@@ -40,7 +40,7 @@ def get_source_choices() -> List[str]:
     """
     列出可选的“限定来源”，包括：
     - 已索引到向量库中的 source 字段
-    - data/markdown 目录下的 markdown 文件名（stem）
+    - data/markdown_n 目录下的 markdown 文件名（stem）
     - pic5 目录下的 PDF 文件名（stem），方便用户按原始PDF选择
     """
     sources: set[str] = set()
@@ -55,10 +55,11 @@ def get_source_choices() -> List[str]:
         # 向量库不存在或读取失败时，忽略即可
         pass
 
-    # 2) 补充 markdown 目录下的文件名
-    markdown_dir = Path(config.DATA_PATH) / "markdown"
+    # 2) 补充 markdown_n 目录下的文件名（支持嵌套目录结构）
+    markdown_dir = Path(config.DATA_PATH) / "markdown_n"
     if markdown_dir.exists():
-        for p in markdown_dir.glob("*.md"):
+        # 递归查找所有 .md 文件（支持 markdown_n/文件名/auto/文件名.md 结构）
+        for p in markdown_dir.rglob("*.md"):
             if p.stem:
                 sources.add(p.stem)
 
@@ -74,7 +75,7 @@ def get_source_choices() -> List[str]:
 
 def render_sidebar(ground_truth: pd.DataFrame | None):
     st.sidebar.title("🗂 年报数据")
-    st.sidebar.write(f"Markdown 路径: `{Path(config.DATA_PATH) / 'markdown'}`")
+    st.sidebar.write(f"Markdown 路径: `{Path(config.DATA_PATH) / 'markdown_n'}`")
     st.sidebar.write(f"向量数据库: `{config.VECTOR_DB_PATH}`")
     st.sidebar.divider()
 

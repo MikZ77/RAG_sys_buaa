@@ -108,28 +108,29 @@ def test_answer(query: str):
 
 
 def check_markdown_files():
-    """检查markdown文件是否存在"""
+    """检查markdown文件是否存在（支持嵌套目录结构）"""
     print("\n" + "=" * 60)
     print("4. 检查markdown文件")
     print("=" * 60)
     
-    markdown_dir = os.path.join(config.DATA_PATH, "markdown")
+    markdown_dir = os.path.join(config.DATA_PATH, "markdown_n")
     
     if not os.path.exists(markdown_dir):
         print(f"❌ Markdown目录不存在: {markdown_dir}")
         return False
     
-    md_files = [f for f in os.listdir(markdown_dir) if f.endswith('.md')]
+    # 递归查找所有 .md 文件（支持 markdown_n/文件名/auto/文件名.md 结构）
+    from pathlib import Path
+    md_files = list(Path(markdown_dir).rglob("*.md"))
     print(f"✓ 找到 {len(md_files)} 个markdown文件")
     
     # 查找中国海油相关文件
-    haiyang_files = [f for f in md_files if '海洋' in f or '海油' in f]
+    haiyang_files = [f for f in md_files if '海洋' in f.name or '海油' in f.name]
     if haiyang_files:
         print(f"\n✓ 找到中国海油相关文件:")
         for f in haiyang_files:
-            file_path = os.path.join(markdown_dir, f)
-            size = os.path.getsize(file_path)
-            print(f"  - {f} ({size/1024:.1f} KB)")
+            size = f.stat().st_size
+            print(f"  - {f.name} ({size/1024:.1f} KB)")
     else:
         print("\n⚠️  未找到中国海油相关文件")
     
@@ -155,7 +156,7 @@ def main():
         print("\n可以运行以下命令索引文档:")
         print("  python index_markdown.py")
         print("  或")
-        print("  python main.py --mode index --data data/markdown/9中海洋2024.md")
+        print("  python main.py --mode index --data data/markdown_n/9中海洋2024/auto/9中海洋2024.md")
         return
     
     # 3. 测试搜索
