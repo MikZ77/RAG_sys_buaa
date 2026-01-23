@@ -17,9 +17,9 @@ ENV/
 *.swo
 
 # Data and cache
-data/*.txt
+data/
 !data/sample_documents.txt
-data/markdown_n/
+pic5/
 *.pkl
 *.index
 vector_db/
