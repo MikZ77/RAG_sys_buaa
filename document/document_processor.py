@@ -16,6 +16,46 @@ if project_root not in sys.path:
     sys.path.insert(0, project_root)
 from core import config
 
+
+def _is_likely_table_chunk(text: str) -> bool:
+    """粗判是否为以表格为主的 chunk，避免对其注入别名而冲淡表格语义、导致表格检索不到。"""
+    if not (text or "").strip():
+        return False
+    t = (text or "").strip()
+    # 常见 Markdown 表格：含 | 与 --- 或 | 较多
+    if "|" not in t:
+        return False
+    if "|---" in t or "| ---" in t or "-|-" in t:
+        return True
+    if t.count("|") >= 5:
+        return True
+    return False
+
+
+def inject_source_aliases(text: str, source: str) -> str:
+    """
+    若 source（如文件名 stem）中包含实体别名表中的关键词，则将对应名称注入 chunk 文本，
+    使仅文件名含「QP」的文档也能被「QatarEnergy」检索到。
+    对以表格为主的 chunk 不注入，以免冲淡表格语义、导致表格信息检索不到。
+    """
+    if _is_likely_table_chunk(text):
+        return text
+    aliases = getattr(config, "ENTITY_ALIASES", {}) or {}
+    if not aliases or not (source or "").strip():
+        return text
+    s = (source or "").lower()
+    extra: list = []
+    for key, vals in aliases.items():
+        if (key or "").lower() in s:
+            for v in (vals or []):
+                v = (v or "").strip()
+                if v and v not in extra:
+                    extra.append(v)
+    if not extra:
+        return text
+    return (text or "").strip() + " " + " ".join(extra)
+
+
 # 尝试导入可选依赖
 try:
     import pypandoc
@@ -415,6 +455,7 @@ class SemanticChunker:
         chunk_id: int,
     ) -> Dict[str, str]:
         chunk_text = " ".join(sentences).strip()
+        chunk_text = inject_source_aliases(chunk_text, source_name)
         metadata = {
             "source": source_name,
             "file_path": file_path,
@@ -477,6 +518,7 @@ class SimpleChunker:
 
     @staticmethod
     def _build_chunk(text: str, size: int, source: str, file_path: str, chunk_id: int) -> Dict[str, str]:
+        text = inject_source_aliases(text, source)
         return {
             "text": text,
             "source": source,

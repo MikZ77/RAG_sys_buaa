@@ -175,22 +175,24 @@ class VectorDB:
 
     @staticmethod
     def _match_source(meta: Dict, source_filter: str) -> bool:
-        if not meta:
-            return False
+        if not meta or not source_filter:
+            return bool(meta and source_filter)
         source = (meta.get("source") or "").lower()
         file_path = (meta.get("file_path") or "").lower()
-        return source_filter.lower() in source or source_filter.lower() in file_path
+        ef = source_filter.lower()
+        # 实体别名：筛选「QatarEnergy」时也命中 source 中含「QP」的文档
+        effective = [ef]
+        for k, v in (getattr(config, "ENTITY_ALIASES", {}) or {}).items():
+            if k and (k.lower() in ef):
+                effective.extend((x or "").lower() for x in (v or []) if x)
+        return any(f in source or f in file_path for f in effective)
 
 
 if __name__ == "__main__":
-    # 测试代码
-    from embedding import EmbeddingModel
-    
-    # 初始化模型
-    embedding_model = EmbeddingModel()
-    
-    # 创建向量数据库
-    vectordb = VectorDB()
+    from core.embedding import get_embedding_model
+
+    embedding_model = get_embedding_model()
+    vectordb = VectorDB(embedding_dim=embedding_model.embedding_dim)
     
     # 准备测试文档
     documents = [

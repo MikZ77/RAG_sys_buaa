@@ -49,19 +49,22 @@ CHUNK_MAX_SENTENCES = int(os.environ.get("CHUNK_MAX_SENTENCES", "12"))
 CHUNK_SIMILARITY_THRESHOLD = float(os.environ.get("CHUNK_SIMILARITY_THRESHOLD", "0.35"))
 
 # Embedding配置
+# EMBEDDING_BACKEND: local=本地模型(占磁盘) | custom=走 CUSTOM_LLM_API 的 /embeddings，省磁盘、按量付费
+EMBEDDING_BACKEND = os.environ.get("EMBEDDING_BACKEND", "local")
 EMBEDDING_MODEL = "sentence-transformers/paraphrase-multilingual-mpnet-base-v2"
-EMBEDDING_DIM = 768
+EMBEDDING_DIM = int(os.environ.get("EMBEDDING_DIM", "768"))
+# custom 时使用，须与接口返回维度一致，例如 text-embedding-004=768, text-embedding-3-small=1536
+CUSTOM_EMBEDDING_MODEL = os.environ.get("CUSTOM_EMBEDDING_MODEL", "text-embedding-004")
 DEVICE = "cuda" if os.environ.get("CUDA_VISIBLE_DEVICES") is not None else "cpu"
 
 # Reranking配置
+# huggingface=本地 bge-reranker(约1.1GB) | qwen|zhipu=在线 Rerank API(需对应 Key) | simple=不加载模型、按检索分排序，省磁盘
 RERANK_MODEL = os.environ.get("RERANK_MODEL", "BAAI/bge-reranker-base")
 RERANK_BACKEND = os.environ.get("RERANK_BACKEND", "huggingface")  # huggingface | qwen | zhipu | simple
 QWEN_API_KEY = os.environ.get("QWEN_API_KEY") or os.environ.get("DASHSCOPE_API_KEY", "")
-QWEN_RERANK_MODEL = os.environ.get("QWEN_RERANK_MODEL", "qwen-rerank-5b")
-QWEN_RERANK_ENDPOINT = os.environ.get(
-    "QWEN_RERANK_ENDPOINT",
-    "https://dashscope.aliyuncs.com/api/v1/services/rerank"
-)
+QWEN_RERANK_MODEL = os.environ.get("QWEN_RERANK_MODEL", "qwen3-rerank")
+# 不设则按模型自动选：qwen3-rerank→国际 /compatible-api/v1/reranks，gte-rerank-v2→国内 /api/v1/services/rerank/text-rerank/text-rerank
+QWEN_RERANK_ENDPOINT = os.environ.get("QWEN_RERANK_ENDPOINT", "")
 ZHIPU_API_KEY = os.environ.get("ZHIPU_API_KEY", "")
 ZHIPU_RERANK_MODEL = os.environ.get("ZHIPU_RERANK_MODEL", "rerank-13b")
 ZHIPU_RERANK_ENDPOINT = os.environ.get(
@@ -103,8 +106,9 @@ REWRITE_WITH_CONTEXT_TEMPLATE = """
 
 # Agentic Q&A配置
 QA_LLM = os.environ.get("QA_LLM", "gemini-2.5-pro")  # 或 "gpt-4-turbo-preview", "claude-3-opus"
-MAX_CONTEXT_LENGTH = 4000
-MAX_TOKENS = 2000
+# 拼给 LLM 的上下文长度上限（按字符计）。表格等长 chunk 超长会被截断后保留前段，不再整段丢弃。表多/长文档建议 .env 设 8000～12000
+MAX_CONTEXT_LENGTH = int(os.environ.get("MAX_CONTEXT_LENGTH", "4000"))
+MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "2000"))
 
 # API配置（支持环境变量和.env文件）
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
@@ -134,4 +138,29 @@ LOCAL_LLM_LOAD_IN_4BIT = os.environ.get("LOCAL_LLM_LOAD_IN_4BIT", "0") != "0"
 
 # 知识图谱配置
 USE_KNOWLEDGE_GRAPH = os.environ.get("USE_KNOWLEDGE_GRAPH", "0") != "0"
+
+# 实体别名：用于查询扩展与索引增强，使「QatarEnergy」与「QP」等可互相命中
+# 格式 {"显示名/常用名": ["别名1", "别名2"]}，检索与 source 匹配时会双向展开
+# 可通过 ENTITY_ALIASES_JSON 指向 JSON 文件覆盖（格式相同）
+_ENTITY_ALIASES_DEFAULT = {
+    "QatarEnergy": ["QP", "Qatar Petroleum"],
+    "QP": ["QatarEnergy", "Qatar Petroleum"],
+}
+_aliases_path = os.environ.get("ENTITY_ALIASES_JSON", "").strip()
+if _aliases_path and os.path.isfile(_aliases_path):
+    try:
+        import json
+        with open(_aliases_path, "r", encoding="utf-8") as f:
+            ENTITY_ALIASES = json.load(f)
+    except Exception:
+        ENTITY_ALIASES = _ENTITY_ALIASES_DEFAULT
+else:
+    ENTITY_ALIASES = _ENTITY_ALIASES_DEFAULT
+
+# 查询扩展时跳过这些 key：若用户已搜「QP」，不再追加 QatarEnergy 等，避免稀释结果、把原本能命中的 QP 文档挤下去
+# 仅对「QatarEnergy」等长名做扩展、补上 QP；搜 QP 时保持原查询。逗号分隔，如 QUERY_EXPAND_SKIP_KEYS=QP,ABC；置空则不对任何 key 跳过
+_qesk = (os.environ.get("QUERY_EXPAND_SKIP_KEYS") if "QUERY_EXPAND_SKIP_KEYS" in os.environ else None) or "QP"
+QUERY_EXPAND_SKIP_KEYS = frozenset() if not (_qesk or "").strip() else frozenset(
+    k for k in (_qesk or "").split(",") if (k or "").strip()
+) or frozenset({"QP"})
 

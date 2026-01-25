@@ -80,20 +80,34 @@ class QwenAPIReranker:
     ):
         self.api_key = api_key or config.QWEN_API_KEY
         self.model_name = model_name or config.QWEN_RERANK_MODEL
-        self.endpoint = endpoint or config.QWEN_RERANK_ENDPOINT
+        ep = endpoint or config.QWEN_RERANK_ENDPOINT
+        if ep:
+            self.endpoint = ep
+        elif (self.model_name or "").lower() == "gte-rerank-v2":
+            self.endpoint = "https://dashscope.aliyuncs.com/api/v1/services/rerank/text-rerank/text-rerank"
+        else:
+            # qwen3-rerank 仅在国际(新加坡)，需对应区域的 API Key
+            self.endpoint = "https://dashscope-intl.aliyuncs.com/compatible-api/v1/reranks"
         if not self.api_key:
             raise ValueError("缺少 Qwen Rerank API Key")
 
     def rerank(self, query: str, documents: List[str], top_k: int = None) -> List[Tuple[str, float]]:
         top_k = top_k or len(documents)
-        payload = {
-            "model": self.model_name,
-            "input": {
+        # qwen3-rerank: query/documents/top_n 与 model 同级，无 input、无 parameters；gte-rerank-v2: 用 input + parameters
+        use_input = (self.model_name or "").lower() == "gte-rerank-v2"
+        if use_input:
+            payload = {
+                "model": self.model_name,
+                "input": {"query": query, "documents": documents},
+                "parameters": {"top_n": top_k},
+            }
+        else:
+            payload = {
+                "model": self.model_name or "qwen3-rerank",
                 "query": query,
-                "documents": [{"text": doc} for doc in documents],
-            },
-            "parameters": {"top_n": top_k},
-        }
+                "documents": documents,
+                "top_n": top_k,
+            }
         headers = {
             "Authorization": f"Bearer {self.api_key}",
             "Content-Type": "application/json",
@@ -104,13 +118,23 @@ class QwenAPIReranker:
             data=json.dumps(payload),
             timeout=60,
         )
-        response.raise_for_status()
+        if response.status_code != 200:
+            try:
+                err = response.json()
+            except Exception:
+                err = response.text
+            raise RuntimeError(
+                f"Qwen Rerank API 请求失败 {response.status_code}，model={self.model_name}，响应: {err}"
+            ) from None
         data = response.json()
 
         results = data.get("output", {}).get("results") or data.get("results") or []
         scored = []
         for result in results:
-            text = result.get("text") or result.get("document", {}).get("text")
+            text = result.get("text")
+            if not text:
+                doc = result.get("document")
+                text = doc.get("text") if isinstance(doc, dict) else (doc if isinstance(doc, str) else None)
             if not text:
                 idx = result.get("index")
                 if idx is not None and 0 <= idx < len(documents):

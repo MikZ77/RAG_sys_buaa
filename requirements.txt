@@ -20,7 +20,12 @@ accelerate>=0.20.0
 openai-whisper>=20231117
 streamlit>=1.38.0
 pandas>=2.0.0
+openpyxl>=3.0.0
 pdfplumber>=0.11.0
+
+# RAG 评估（可选，用于 BLEU/ROUGE）
+# nltk>=3.8.0
+# rouge-score>=0.1.0
 
 # 文档处理（可选）
 pypandoc>=1.12  # PDF转换

@@ -11,7 +11,6 @@ sys.path.insert(0, project_root)
 
 from core import config
 from core.vectordb import VectorDB
-from core.embedding import EmbeddingModel
 from app.main import RAGSystem
 
 

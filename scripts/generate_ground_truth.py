@@ -206,30 +206,53 @@ def process_all_documents(markdown_dir: Path, output_file: Path) -> pd.DataFrame
     Returns:
         生成的DataFrame
     """
-    # 查找所有markdown文件（优先使用enhanced版本）
-    md_files = []
-    for md_file in markdown_dir.rglob("*.md"):
-        # 跳过enhanced文件（我们会单独处理）
-        if "_enhanced.md" in md_file.name:
-            continue
-        md_files.append(md_file)
+    # 收集文档：每个逻辑文档（按 base 名去重）只处理一次，内容优先用 *_enhanced.md
+    # - 有 a.md：以 a 为入口，若存在 a_enhanced.md 则读 enhanced，否则读 a.md
+    # - 只有 a_enhanced.md：也以 a 为入口，直接读 a_enhanced.md（避免“只有 enhanced 时 0 个文档”）
+    all_md = list(markdown_dir.rglob("*.md"))
+    seen = set()
+    md_entries = []  # (path, file_stem)
+    for p in all_md:
+        if "_enhanced.md" in p.name:
+            base = p.stem.replace("_enhanced", "")
+            if base in seen:
+                continue
+            if (p.parent / f"{base}.md").exists():
+                continue  # 有原版，由原版作为入口
+            seen.add(base)
+            md_entries.append((p, base))
+        else:
+            if p.stem in seen:
+                continue
+            seen.add(p.stem)
+            md_entries.append((p, p.stem))
+    md_entries.sort(key=lambda x: x[1])
     
-    # 按文件名排序
-    md_files.sort(key=lambda x: x.name)
+    if len(md_entries) == 0:
+        print(f"找到 0 个文档需要处理\n")
+        print("可能原因与排查：")
+        print(f"  1) 输入目录（绝对路径）: {markdown_dir.resolve()}")
+        print(f"  2) 该目录下递归找到的 *.md 总数: {len(all_md)}")
+        if len(all_md) > 0:
+            print("     → 若均为空文件或非 .md，或路径/权限异常，请检查。")
+        else:
+            print("     → 目录下没有 .md 文件，请检查 --input_dir 或 MARKDOWN_INPUT_DIR。")
+        print("  3) 模型/API 在「找到文档之后」才调用，当前未到该步骤。\n")
+        return pd.DataFrame()
     
-    print(f"找到 {len(md_files)} 个文档需要处理\n")
+    print(f"找到 {len(md_entries)} 个文档需要处理（含仅 _enhanced 的文档）\n")
     
     all_data = []
     
-    for idx, md_file in enumerate(md_files, 1):
-        # 检查是否有enhanced版本
-        enhanced_file = md_file.parent / f"{md_file.stem}_enhanced.md"
+    for idx, (md_file, file_stem) in enumerate(md_entries, 1):
+        # 内容优先：若存在 {file_stem}_enhanced.md 则用 enhanced，否则用当前 path
+        enhanced_file = md_file.parent / f"{file_stem}_enhanced.md"
         if enhanced_file.exists():
             content_file = enhanced_file
-            print(f"[{idx}/{len(md_files)}] 处理: {md_file.stem} (使用enhanced版本)")
+            print(f"[{idx}/{len(md_entries)}] 处理: {file_stem} (使用 enhanced 版本)")
         else:
             content_file = md_file
-            print(f"[{idx}/{len(md_files)}] 处理: {md_file.stem}")
+            print(f"[{idx}/{len(md_entries)}] 处理: {file_stem}")
         
         # 读取文档内容
         try:
@@ -245,7 +268,7 @@ def process_all_documents(markdown_dir: Path, output_file: Path) -> pd.DataFrame
         
         # 生成问答对
         print(f"  正在生成问答对...")
-        qa_pairs = generate_qa_pairs(content, md_file.stem)
+        qa_pairs = generate_qa_pairs(content, file_stem)
         
         if len(qa_pairs) < 3:
             print(f"  ⚠️  生成的问答对不足3个，跳过此文档")
@@ -253,7 +276,7 @@ def process_all_documents(markdown_dir: Path, output_file: Path) -> pd.DataFrame
         
         # 构建数据行
         row = {
-            "文件名": md_file.stem,  # 使用文件名（不含扩展名）
+            "文件名": file_stem,
             "问题1": qa_pairs[0][0],
             "回答1": qa_pairs[0][1],
             "问题2": qa_pairs[1][0],

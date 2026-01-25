@@ -11,10 +11,11 @@ project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, project_root)
 
 from core import config
-from core.embedding import EmbeddingModel
+from core.embedding import get_embedding_model
 from core.vectordb import VectorDB
 from core.reranking import create_reranker, SimpleReranker
 from core.query_rewrite import QueryRewriter, SimpleQueryRewriter
+from core.query_expansion import expand_query_with_synonyms
 from core.agentic_qa import AgenticQA, QAResult
 
 # 可选组件
@@ -38,8 +39,8 @@ class RAGSystem:
         print("正在初始化RAG系统...")
         
         # 初始化各个组件
-        self.embedding_model = EmbeddingModel()
-        self.vectordb = VectorDB()
+        self.embedding_model = get_embedding_model()
+        self.vectordb = VectorDB(embedding_dim=self.embedding_model.embedding_dim)
         
         # 可选组件（根据配置选择）
         use_llm = bool(
@@ -231,6 +232,8 @@ class RAGSystem:
         use_rerank: bool = True,
         source_filter: Optional[str] = None,
     ) -> List[Tuple[str, float, Dict]]:
+        # 按实体别名扩展查询，使「QatarEnergy」与「QP」等可互相命中
+        query = expand_query_with_synonyms(query)
         query_embedding = self.embedding_model.encode_query(query)
         raw_results = self.vectordb.search(
             query_embedding,

@@ -145,143 +145,129 @@ class LLMClient:
             }
         
         if self.provider == "custom":
-            # 对于custom provider，使用requests直接调用API，避免OpenAI SDK的base_url处理问题
-            # 这样可以与enhance_mineru_output.py中的方式保持一致
+            # 使用 OpenAI 兼容的 /chat/completions，与 generate_ground_truth、使用文档一致。
+            # CUSTOM_LLM_API_BASE 应为 https://api.gpt.ge/v1 等，不再走 Gemini 原生 generateContent。
             import requests
-            # 使用初始化时存储的API配置
+
             api_key = getattr(self, 'api_key', None) or self.settings.api_key or config.CUSTOM_LLM_API_KEY
-            # 获取base_url，优先使用初始化时存储的值
             stored_base_url = getattr(self, 'base_url', None)
             settings_base_url = self.settings.api_base
             config_base_url = config.CUSTOM_LLM_API_BASE
-            base_url = stored_base_url or settings_base_url or config_base_url
-            
-            # 调试信息：记录所有base_url来源
+            base_url = (stored_base_url or settings_base_url or config_base_url or "").rstrip("/")
+
             if not base_url:
                 raise ValueError(
-                    f"base_url未设置！\n"
-                    f"  stored_base_url: {stored_base_url}\n"
-                    f"  settings_base_url: {settings_base_url}\n"
-                    f"  config_base_url: {config_base_url}"
+                    f"base_url 未设置 (CUSTOM_LLM_API_BASE)。"
                 )
-            
-            # 确保不会使用OpenAI SDK
+
             if self.client is not None:
-                raise RuntimeError("Custom provider不应该有OpenAI客户端，请检查初始化代码")
-            
-            # 根据API文档：https://api-gpt-ge.apifox.cn/381349186e0
-            # 使用Gemini原生格式：/v1beta/models/{model}:generateContent
-            # server是 https://api.gpt.ge
-            base_url = "https://api.gpt.ge"
-            model = self.model
-            url = f"{base_url}/v1beta/models/{model}:generateContent"
-            
-            # 转换OpenAI格式的messages为Gemini原生格式
-            # OpenAI格式: [{"role": "system", "content": "..."}, {"role": "user", "content": "..."}]
-            # Gemini格式: {"contents": [{"role": "user", "parts": [{"text": "..."}]}]}
-            contents = []
-            system_prompt = ""
-            
-            for msg in messages:
-                role = msg.get("role", "user")
-                content = msg.get("content", "")
-                
-                if role == "system":
-                    # Gemini没有system角色，需要合并到第一个user消息中
-                    system_prompt = content
-                elif role == "user":
-                    # 如果有system prompt，合并到user消息中
-                    if system_prompt:
-                        full_content = f"{system_prompt}\n\n{content}"
-                        system_prompt = ""  # 只使用一次
-                    else:
-                        full_content = content
-                    
-                    contents.append({
-                        "role": "user",
-                        "parts": [{"text": full_content}]
-                    })
-                elif role == "assistant":
-                    contents.append({
-                        "role": "assistant",
-                        "parts": [{"text": content}]
-                    })
-            
-            # 如果还有未使用的system prompt，添加到第一个消息
-            if system_prompt and contents:
-                if contents[0]["role"] == "user":
-                    first_text = contents[0]["parts"][0]["text"]
-                    contents[0]["parts"][0]["text"] = f"{system_prompt}\n\n{first_text}"
-            
-            # 构建Gemini原生格式的请求体
+                raise RuntimeError("Custom provider 不应初始化 OpenAI 客户端")
+
+            url = f"{base_url}/chat/completions"
             payload = {
-                "contents": contents
+                "model": self.model,
+                "messages": messages,
+                "max_tokens": max_tokens,
+                "temperature": temperature,
             }
-            
-            # 添加可选参数到generationConfig（根据Gemini API文档）
-            generation_config = {}
-            if temperature is not None:
-                generation_config["temperature"] = temperature
-            if max_tokens is not None:
-                generation_config["maxOutputTokens"] = max_tokens
-            
-            # 如果有generationConfig参数，添加到payload
-            if generation_config:
-                payload["generationConfig"] = generation_config
-            
             headers = {
                 "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json"
+                "Content-Type": "application/json",
             }
-            
+
             try:
                 response = requests.post(url, json=payload, headers=headers, timeout=120)
                 response.raise_for_status()
                 result = response.json()
-                
-                # 解析Gemini原生格式的响应
-                # Gemini原生响应格式：{"candidates": [{"content": {"parts": [{"text": "..."}]}}]}
+
+                def _extract_text_from_message(msg) -> str:
+                    if msg is None:
+                        return ""
+                    if isinstance(msg, str):
+                        return msg.strip()
+                    if not isinstance(msg, dict):
+                        return ""
+                    raw = msg.get("content")
+                    if isinstance(raw, str):
+                        return raw.strip()
+                    # 部分 OpenAI 兼容 / 多模态接口：content 为 [{"type":"text","text":"..."}]
+                    if isinstance(raw, list):
+                        out = []
+                        for p in raw:
+                            if isinstance(p, dict) and (p.get("type") == "text" or "text" in p):
+                                t = p.get("text")
+                                if isinstance(t, str) and t.strip():
+                                    out.append(t.strip())
+                        return " ".join(out) if out else ""
+
                 content = ""
-                if "candidates" in result and len(result["candidates"]) > 0:
-                    candidate = result["candidates"][0]
-                    if "content" in candidate and "parts" in candidate["content"]:
-                        parts = candidate["content"]["parts"]
-                        # 合并所有parts中的text内容（可能有多个parts）
-                        text_parts = []
-                        for part in parts:
-                            if "text" in part:
-                                text_parts.append(part["text"])
-                        if text_parts:
-                            content = " ".join(text_parts).strip()
-                elif "choices" in result and len(result["choices"]) > 0:
-                    # 兼容OpenAI格式的响应
-                    content = result["choices"][0].get("message", {}).get("content", "").strip()
-                else:
-                    # 如果响应格式不同，尝试其他字段
-                    content = str(result).strip()
-                
+                c0 = None
+
+                # 1) OpenAI 格式：choices[0].message.content（支持 content 为 str 或 list）
+                if "choices" in result and len(result["choices"]) > 0:
+                    c0 = result["choices"][0]
+                    msg = c0.get("message")
+                    content = _extract_text_from_message(msg if isinstance(msg, dict) else {})
+                    # 少数兼容实现把内容放在 choices[0].delta 里（即便未开 streaming）
+                    if not content:
+                        content = _extract_text_from_message(c0.get("delta") if isinstance(c0.get("delta"), dict) else {})
+
+                # 2) 若没有 choices，尝试 Gemini 原生格式（部分代理可能混用）
+                if not content and "candidates" in result and len(result["candidates"]) > 0:
+                    c = result["candidates"][0]
+                    parts = (c.get("content") or {}).get("parts") or []
+                    texts = [p.get("text", "") for p in parts if isinstance(p, dict) and p.get("text")]
+                    if texts:
+                        content = " ".join(texts).strip()
+                    reason = c.get("finishReason") or c.get("finish_reason")
+                    if not content and reason:
+                        raise ValueError(
+                            f"模型返回无文本内容，finishReason={reason}。"
+                            f" 若为 SAFETY/BLOCKED，请调整请求或更换模型。响应键: {list(result.keys())}"
+                        )
+
+                # 3) 仍为空时：给出诊断信息，便于排查
                 if not content:
-                    raise ValueError(f"无法从响应中提取内容。响应格式: {list(result.keys())}")
-                
-                return {
-                    "content": content,
-                    "raw": result,
-                }
+                    reason = (c0 or {}).get("finish_reason") or (c0 or {}).get("finishReason")
+                    if reason == "content_filter":
+                        raise ValueError(
+                            f"接口返回 content_filter，模型未生成内容（可能触发安全策略）。响应键: {list(result.keys())}"
+                        )
+                    # finish_reason=length 表示因 max_tokens 被截断；部分代理在截断时可能返回空 content
+                    if reason == "length":
+                        raise ValueError(
+                            f"输出因达到 max_tokens 限制被截断，且未返回任何文本（content 为空）。"
+                            f"请尝试：1) 增大 MAX_TOKENS（当前: {max_tokens}，可在 .env 中设置 MAX_TOKENS=4096 等）；"
+                            f"2) 缩短输入的上下文或 prompt。请求: {url}，模型: {self.model}"
+                        )
+                    diag = []
+                    if c0 is not None:
+                        diag.append(f"choices[0] 的键: {list(c0.keys())}")
+                        diag.append(f"finish_reason: {repr((c0 or {}).get('finish_reason'))}")
+                        m = c0.get("message")
+                        if m is not None:
+                            diag.append(f"message 的键: {list(m.keys()) if isinstance(m, dict) else type(m).__name__}")
+                            if isinstance(m, dict):
+                                dc = m.get("content")
+                                diag.append(f"content 类型: {type(dc).__name__}, 示例: {repr(str(dc)[:200]) if dc is not None else 'None'}")
+                    raise ValueError(
+                        f"无法从响应中提取内容。响应键: {list(result.keys())}；"
+                        f"请确认该地址为 OpenAI 兼容 /chat/completions：{url}。"
+                        f" 诊断: {'; '.join(diag) if diag else '无'}"
+                    )
+
+                return {"content": content, "raw": result}
             except Exception as e:
-                # 提供更详细的错误信息
-                error_msg = f"Custom API调用失败: {e}"
-                if hasattr(e, 'response'):
-                    if hasattr(e.response, 'url'):
-                        error_msg += f"\n请求URL: {e.response.url}"
-                    if hasattr(e.response, 'text'):
+                err = f"Custom API 调用失败: {e}\n请求: {url}\n模型: {self.model}"
+                if hasattr(e, "response") and e.response is not None:
+                    if getattr(e.response, "url", None):
+                        err += f"\n响应 URL: {e.response.url}"
+                    if getattr(e.response, "text", None):
                         try:
-                            error_detail = e.response.json()
-                            error_msg += f"\n错误详情: {error_detail}"
-                        except:
-                            error_msg += f"\n响应内容: {e.response.text[:200]}"
-                error_msg += f"\n构建的URL: {url}"
-                error_msg += f"\n模型: {model}"
-                raise RuntimeError(error_msg) from e
+                            err += f"\n响应 body: {e.response.json()}"
+                        except Exception:
+                            err += f"\n响应 body: {e.response.text[:500]}"
+                raise RuntimeError(err) from e
 
         if self.provider == "anthropic":
             response = self.client.messages.create(

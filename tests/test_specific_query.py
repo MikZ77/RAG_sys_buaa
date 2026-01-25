@@ -17,7 +17,7 @@ def test_query():
     
     try:
         from core.vectordb import VectorDB
-        from core.embedding import EmbeddingModel
+        from core.embedding import get_embedding_model
         from core import config
         
         # 1. 检查向量数据库
@@ -34,7 +34,7 @@ def test_query():
         
         # 2. 测试embedding
         print("\n2. 测试查询embedding...")
-        embedding_model = EmbeddingModel()
+        embedding_model = get_embedding_model()
         query = "公司资源可持续性策略"
         query_embedding = embedding_model.encode_query(query)
         print(f"   查询: '{query}'")
