@@ -1,9 +1,11 @@
 """
-VectorDB模块：向量数据库，使用 ChromaDB（HNSW 索引）实现持久化检索
+VectorDB模块：向量数据库，使用 ChromaDB（HNSW 索引）实现持久化检索；
+可选 BM25 稀疏检索，用于与向量结果做混合检索（RRF 合并后 rerank）。
 """
 from __future__ import annotations
 
 import os
+import re
 from typing import Dict, List, Tuple
 
 import chromadb
@@ -11,6 +13,20 @@ import numpy as np
 from chromadb.config import Settings
 
 from . import config
+
+try:
+    from rank_bm25 import BM25Okapi
+    _HAS_BM25 = True
+except ImportError:
+    BM25Okapi = None
+    _HAS_BM25 = False
+
+
+def _bm25_tokenize(text: str) -> List[str]:
+    """中文字符单独、英文/数字成词，供 BM25 使用。"""
+    if not (text or "").strip():
+        return []
+    return re.findall(r"[\u4e00-\u9fff]|[a-zA-Z0-9]+", (text or "").lower())
 
 
 class VectorDB:
@@ -35,7 +51,83 @@ class VectorDB:
             metadata={"hnsw:space": "cosine"},
         )
         self._id_counter = self.collection.count()
-        
+        self._bm25_data = None  # 懒加载：{bm25, documents, metadatas} 或从 pkl 读
+
+    def _bm25_pkl_path(self) -> str:
+        safe = re.sub(r'[^\w\-]', '_', self.collection_name)
+        return os.path.join(self.db_path, f"bm25_{safe}.pkl")
+
+    def _rebuild_bm25(self) -> None:
+        """从 Chroma 全量拉取 (documents, metadatas)，构建 BM25 并落盘。"""
+        if not _HAS_BM25 or BM25Okapi is None:
+            return
+        try:
+            n = self.collection.count()
+            if n == 0:
+                self._bm25_data = None
+                return
+            res = self.collection.get(include=["documents", "metadatas"])
+            docs = res.get("documents") or []
+            metas = res.get("metadatas") or []
+            if not docs:
+                self._bm25_data = None
+                return
+            corpus = [_bm25_tokenize(d) for d in docs]
+            bm = BM25Okapi(corpus)
+            self._bm25_data = {"bm25": bm, "documents": docs, "metadatas": metas}
+            import pickle
+            pkl = self._bm25_pkl_path()
+            with open(pkl, "wb") as f:
+                pickle.dump(self._bm25_data, f)
+        except Exception as e:
+            self._bm25_data = None
+            import warnings
+            warnings.warn(f"BM25 构建或保存失败: {e}")
+
+    def _ensure_bm25(self) -> bool:
+        """有 BM25 则 True；否则尝试从 pkl 加载或从 Chroma 重建。"""
+        if self._bm25_data is not None:
+            return True
+        if not _HAS_BM25:
+            return False
+        pkl = self._bm25_pkl_path()
+        if os.path.isfile(pkl):
+            try:
+                import pickle
+                with open(pkl, "rb") as f:
+                    self._bm25_data = pickle.load(f)
+                return True
+            except Exception:
+                pass
+        self._rebuild_bm25()
+        return self._bm25_data is not None
+
+    def bm25_search(
+        self, query: str, top_k: int = 5, source_filter: str = None
+    ) -> List[Tuple[str, float, Dict]]:
+        """
+        BM25 稀疏检索，与 search() 同格式：(doc, score, meta)。
+        若未安装 rank_bm25 或索引为空，返回 []。
+        """
+        if not _HAS_BM25 or not self._ensure_bm25():
+            return []
+        data = self._bm25_data
+        bm, docs, metas = data["bm25"], data["documents"], data["metadatas"]
+        q_tok = _bm25_tokenize(query)
+        if not q_tok:
+            return []
+        scores = bm.get_scores(q_tok)
+        out: List[Tuple[str, float, Dict]] = []
+        for i, sc in enumerate(scores):
+            if i >= len(docs):
+                break
+            meta = metas[i] if i < len(metas) else {}
+            if source_filter and not self._match_source(meta, source_filter):
+                continue
+            out.append((docs[i], float(sc), meta or {}))
+        out.sort(key=lambda x: -x[1])
+        return out[:top_k]
+
     def add_documents(self, embeddings: np.ndarray, documents: List[str], metadata: List[Dict] = None):
         """
         添加文档到向量数据库
@@ -70,7 +162,9 @@ class VectorDB:
                 documents=batch_docs,
                 metadatas=batch_metas,
             )
-    
+        if _HAS_BM25:
+            self._rebuild_bm25()
+
     def search(self, query_embedding: np.ndarray, top_k: int = 5, 
                source_filter: str = None) -> List[Tuple[str, float, Dict]]:
         """

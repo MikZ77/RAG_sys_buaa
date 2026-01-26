@@ -73,6 +73,10 @@ ZHIPU_RERANK_ENDPOINT = os.environ.get(
 )
 TOP_K = 5
 
+# 混合检索：向量 top-k + BM25 top-k 合并去重后再 rerank。USE_HYBRID_RETRIEVAL=1 开启；RRF 的 k 默认 60
+USE_HYBRID_RETRIEVAL = os.environ.get("USE_HYBRID_RETRIEVAL", "0") != "0"
+RRF_K = int(os.environ.get("RRF_K", "60"))
+
 # Query Rewrite配置
 # 默认使用通过 https://api.gpt.ge 的 Gemini OpenAI兼容接口，模型名参考：
 # https://api-gpt-ge.apifox.cn/210339408e0

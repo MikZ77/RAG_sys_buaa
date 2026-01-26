@@ -15,6 +15,18 @@ from app.main import RAGSystem
 from document.document_processor import DocumentProcessor
 
 
+def _get_mem_mb():
+    """当前进程常驻内存 MB，仅在 Linux 下可用；无权限或非 Linux 返回 None。"""
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024  # kB -> MB
+    except Exception:
+        pass
+    return None
+
+
 def index_markdown_file(md_path: str, source_name: str = None):
     """索引单个markdown文件"""
     md_path = Path(md_path)
@@ -47,10 +59,17 @@ def index_markdown_file(md_path: str, source_name: str = None):
     documents = [chunk['text'] for chunk in chunks]
     metadata = [chunk.get('metadata', {}) for chunk in chunks]
     
-    # 索引文档
+    # 索引文档（在关键步骤前后打印内存，定位瞬时峰值）
     try:
+        mem_before = _get_mem_mb()
+        mem_s_before = f"{mem_before:.0f}" if mem_before is not None else "N/A"
+        print(f"  [mem: {mem_s_before} MB] 开始索引 {len(documents)} 个 chunk...", flush=True)
+        
         rag.index_documents(documents, metadata=metadata, save=True)
-        print(f"  ✓ 成功索引到向量数据库")
+        
+        mem_after = _get_mem_mb()
+        mem_s_after = f"{mem_after:.0f}" if mem_after is not None else "N/A"
+        print(f"  ✓ 成功索引到向量数据库  [mem: {mem_s_after} MB]", flush=True)
         return True
     except Exception as e:
         print(f"  ❌ 索引失败: {e}")
@@ -81,12 +100,25 @@ def index_markdown_directory(md_dir: str = None, pattern: str = "*.md"):
         return
     
     print(f"找到 {len(md_files)} 个文件\n")
-    
+    mem = _get_mem_mb()
+    mem_s = f"{mem:.0f}" if mem is not None else "N/A"
+    print(f"[mem: {mem_s} MB] 开始索引 (若中途被 kill，可据此判断是否 OOM)\n", flush=True)
+
     success_count = 0
-    for md_file in md_files:
-        if index_markdown_file(str(md_file)):
-            success_count += 1
-    
+    for i, md_file in enumerate(md_files):
+        mem = _get_mem_mb()
+        mem_s = f"{mem:.0f}" if mem is not None else "N/A"
+        print(f"[{i + 1}/{len(md_files)}]  [mem: {mem_s} MB] ", end="", flush=True)
+        try:
+            if index_markdown_file(str(md_file)):
+                success_count += 1
+        except MemoryError as e:
+            print(f"\n❌ MemoryError（疑似 OOM）: {e}", flush=True)
+            raise
+        except Exception as e:
+            print(f"\n❌ 未预期异常: {e}", flush=True)
+            raise
+
     print(f"\n" + "=" * 60)
     print(f"索引完成: {success_count}/{len(md_files)} 个文件成功")
     print("=" * 60)

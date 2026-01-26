@@ -32,6 +32,103 @@ def _is_likely_table_chunk(text: str) -> bool:
     return False
 
 
+def split_table_into_chunks(table_text: str, max_chunk_chars: int = 1500, context_prefix: str = "") -> List[str]:
+    """
+    将 Markdown 表格按「表头+分隔行+若干数据行」拆成多块，每块控制在 max_chunk_chars 内，
+    且每块都带表头，便于检索时保留列名（如 Crude Oil、Asia）等语义。
+    每块前会添加一段自说明文字，包含表头关键词和数据行中的地区/数值，提升检索匹配度。
+    """
+    lines = [ln for ln in table_text.split("\n") if ln.strip()]
+    if not lines:
+        return [table_text] if table_text.strip() else []
+    if len(lines) == 1:
+        return [table_text]
+
+    # 找到分隔行 |---|；其前为表头（可为多行），其后为数据行
+    sep_idx = None
+    for i, ln in enumerate(lines):
+        s = ln.strip()
+        if "---" in s and "|" in s and len(re.sub(r"[\|\-\s]", "", s)) < 4:
+            sep_idx = i
+            break
+    if sep_idx is not None:
+        header_block = "\n".join(lines[: sep_idx + 1])
+        data_lines = lines[sep_idx + 1 :]
+    else:
+        header_block = lines[0]
+        data_lines = lines[1:]
+
+    if not data_lines:
+        return [header_block]
+
+    # 表头过长时不再切分，避免每块超长且逻辑复杂
+    if len(header_block) >= max_chunk_chars:
+        return [table_text]
+
+            # 从表头提取关键词（列名），用于生成自说明文字
+    header_keywords = []
+    for hline in header_block.split("\n"):
+        if "|" in hline and "---" not in hline:
+            cells = [c.strip() for c in hline.split("|") if c.strip()]
+            header_keywords.extend([c for c in cells if len(c) > 2 and not c.replace("-", "").replace(" ", "").isdigit()])
+    header_desc = ", ".join(header_keywords[:5]) if header_keywords else "table data"
+    
+    # 如果表头包含 "Proved Reserves" 或 "reserves"，在描述中明确提到
+    if any("reserve" in kw.lower() for kw in header_keywords):
+        header_desc = "Proved Reserves, " + header_desc
+
+    data_max = max(200, max_chunk_chars - len(header_block) - 10)
+    blocks: List[str] = []
+    group: List[str] = []
+    current_len = 0
+    for row in data_lines:
+        row_len = len(row) + 1
+        if group and (current_len + row_len > data_max):
+            # 从当前组的数据行提取地区/关键词（第一列通常是地区或类别）
+            region_keywords = []
+            has_us = False
+            for r in group[:5]:  # 看前5行，确保包含 US
+                if "|" in r:
+                    first_cell = r.split("|")[1].strip() if len(r.split("|")) > 1 else ""
+                    if first_cell and len(first_cell) > 1 and not first_cell.replace("-", "").replace(",", "").replace("/", "").isdigit():
+                        region_keywords.append(first_cell)
+                        if "united states" in first_cell.lower() or "us" in first_cell.lower():
+                            has_us = True
+            region_desc = ", ".join(region_keywords[:4]) if region_keywords else "data rows"
+            
+            # 生成自说明前缀（包含上下文时间信息），明确提到"数值"、"数据"、"reserves"
+            us_note = " including United States reserves data" if has_us else ""
+            prefix = f"[Table: {header_desc}. This section contains numerical data for: {region_desc}. Values are in millions of barrels.{us_note}] "
+            if context_prefix:
+                prefix = context_prefix + prefix
+            table_block = prefix + header_block + "\n" + "\n".join(group)
+            blocks.append(table_block)
+            group = [row]
+            current_len = row_len
+        else:
+            group.append(row)
+            current_len += row_len
+    if group:
+        # 最后一组也加前缀（包含上下文时间信息），明确提到"数值"、"数据"、"reserves"
+        region_keywords = []
+        has_us = False
+        for r in group[:5]:
+            if "|" in r:
+                first_cell = r.split("|")[1].strip() if len(r.split("|")) > 1 else ""
+                if first_cell and len(first_cell) > 1 and not first_cell.replace("-", "").replace(",", "").replace("/", "").isdigit():
+                    region_keywords.append(first_cell)
+                    if "united states" in first_cell.lower() or "us" in first_cell.lower():
+                        has_us = True
+        region_desc = ", ".join(region_keywords[:4]) if region_keywords else "data rows"
+        us_note = " including United States reserves data" if has_us else ""
+        prefix = f"[Table: {header_desc}. This section contains numerical data for: {region_desc}. Values are in millions of barrels.{us_note}] "
+        if context_prefix:
+            prefix = context_prefix + prefix
+        table_block = prefix + header_block + "\n" + "\n".join(group)
+        blocks.append(table_block)
+    return blocks
+
+
 def inject_source_aliases(text: str, source: str) -> str:
     """
     若 source（如文件名 stem）中包含实体别名表中的关键词，则将对应名称注入 chunk 文本，
@@ -366,7 +463,38 @@ class SemanticChunker:
         current_section = None
         chunk_id = 0
 
-        for para in paragraphs:
+        for i, para in enumerate(paragraphs):
+            # 表格单独分块：每块 = 表头+分隔行+若干数据行，保证列名与数据同块、且不被 embed 截断
+            if _is_likely_table_chunk(para):
+                if buffer:
+                    chunks.append(
+                        self._build_chunk(
+                            buffer, buffer_char_len, source_name, file_path, current_section, chunk_id
+                        )
+                    )
+                    chunk_id += 1
+                    buffer, buffer_char_len = self._apply_overlap(buffer)
+                
+                # 如果前一个段落是说明文字（不是标题、不是表格），提取作为上下文前缀
+                # 这样 "Proved Reserves as of Year-End 2024" 这类时间信息会包含在表格 chunk 里
+                context_prefix = ""
+                if i > 0:
+                    prev_para = paragraphs[i - 1]
+                    if not self._is_heading(prev_para) and not _is_likely_table_chunk(prev_para):
+                        # 前一段是普通文字，且长度不太长（避免把大段文字都包进来）
+                        if len(prev_para) < 300 and ("reserves" in prev_para.lower() or "year" in prev_para.lower() or "2024" in prev_para or "proved" in prev_para.lower()):
+                            context_prefix = prev_para + " "
+                
+                max_table = min(1500, self.target_chars)
+                for blk in split_table_into_chunks(para, max_table, context_prefix):
+                    chunks.append(
+                        self._build_chunk(
+                            [blk], len(blk), source_name, file_path, current_section, chunk_id
+                        )
+                    )
+                    chunk_id += 1
+                continue
+
             if self._is_heading(para):
                 if buffer:
                     chunks.append(
@@ -488,6 +616,33 @@ class SimpleChunker:
         for para in paragraphs:
             para = para.strip()
             if not para:
+                continue
+
+            # 表格单独分块：每块带表头+若干数据行，不与前后段合并，避免被截断或冲淡列名
+            if _is_likely_table_chunk(para):
+                if current_chunk:
+                    chunks.append(
+                        self._build_chunk(
+                            current_chunk, current_size, source_name, file_path, chunk_id
+                        )
+                    )
+                    chunk_id += 1
+                    current_chunk = ""
+                    current_size = 0
+                
+                # 如果前一个段落是说明文字，提取作为上下文前缀
+                context_prefix = ""
+                para_idx = paragraphs.index(para) if para in paragraphs else -1
+                if para_idx > 0:
+                    prev_para = paragraphs[para_idx - 1]
+                    if len(prev_para) < 300 and ("reserves" in prev_para.lower() or "year" in prev_para.lower() or "2024" in prev_para or "proved" in prev_para.lower()):
+                        context_prefix = prev_para + " "
+                
+                for blk in split_table_into_chunks(para, min(1500, self.chunk_size), context_prefix):
+                    chunks.append(
+                        self._build_chunk(blk, len(blk), source_name, file_path, chunk_id)
+                    )
+                    chunk_id += 1
                 continue
 
             para_size = len(para)

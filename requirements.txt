@@ -39,6 +39,9 @@ pdfplumber>=0.11.0  # PDF表格提取
 # langchain>=0.0.200  # 如果需要使用LangChain
 # langchain-community>=0.0.10
 
+# 混合检索（向量 + BM25）
+rank_bm25>=0.2.2
+
 # 知识图谱
 networkx>=3.0  # 知识图谱构建
 

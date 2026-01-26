@@ -18,6 +18,58 @@ from core.query_rewrite import QueryRewriter, SimpleQueryRewriter
 from core.query_expansion import expand_query_with_synonyms
 from core.agentic_qa import AgenticQA, QAResult
 
+
+def _get_mem_mb():
+    """当前进程常驻内存 MB，仅在 Linux 下可用；无权限或非 Linux 返回 None。"""
+    try:
+        with open("/proc/self/status", "r", encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) / 1024  # kB -> MB
+    except Exception:
+        pass
+    return None
+
+# 可选组件
+
+
+def _merge_rrf(
+    vec: List[Tuple[str, float, Dict]],
+    bm25: List[Tuple[str, float, Dict]],
+    k: int = 60,
+    top_n: int = 20,
+) -> List[Tuple[str, float, Dict]]:
+    """向量 top-k 与 BM25 top-k 按 RRF 合并去重，返回 (doc, rrf_score, meta) 依 rrf 降序前 top_n。"""
+    # doc_text -> (doc, meta, rrf)
+    acc: Dict[str, tuple] = {}
+
+    for rank, (doc, _, meta) in enumerate(vec, 1):
+        key = (doc or "").strip()
+        if not key:
+            continue
+        rrf = 1.0 / (k + rank)
+        if key not in acc:
+            acc[key] = (doc, meta or {}, rrf)
+        else:
+            _, m, r = acc[key]
+            acc[key] = (doc, m, r + rrf)
+
+    for rank, (doc, _, meta) in enumerate(bm25, 1):
+        key = (doc or "").strip()
+        if not key:
+            continue
+        rrf = 1.0 / (k + rank)
+        if key not in acc:
+            acc[key] = (doc, meta or {}, rrf)
+        else:
+            d, m, r = acc[key]
+            acc[key] = (d, m, r + rrf)
+
+    out = [(d, s, m) for d, m, s in acc.values()]
+    out.sort(key=lambda x: -x[1])
+    return out[:top_n]
+
+
 # 可选组件
 try:
     from kg.knowledge_graph import KnowledgeGraph
@@ -82,13 +134,25 @@ class RAGSystem:
         print(f"正在索引 {len(documents)} 个文档...")
         
         # 生成向量
+        mem = _get_mem_mb()
+        mem_s = f"{mem:.0f}" if mem is not None else "N/A"
+        print(f"  [mem: {mem_s} MB] 生成 embedding...", flush=True)
         embeddings = self.embedding_model.encode_documents(documents)
         
-        # 添加到向量数据库
+        # 添加到向量数据库（可能瞬时峰值）
+        mem = _get_mem_mb()
+        mem_s = f"{mem:.0f}" if mem is not None else "N/A"
+        print(f"  [mem: {mem_s} MB] 写入 Chroma (add_documents)...", flush=True)
         self.vectordb.add_documents(embeddings, documents, metadata)
         
         if save:
+            mem = _get_mem_mb()
+            mem_s = f"{mem:.0f}" if mem is not None else "N/A"
+            print(f"  [mem: {mem_s} MB] 持久化 (save)...", flush=True)
             self.vectordb.save()
+            mem = _get_mem_mb()
+            mem_s = f"{mem:.0f}" if mem is not None else "N/A"
+            print(f"  [mem: {mem_s} MB] save 完成", flush=True)
         
         # 构建知识图谱（如果启用）
         if build_kg and self.use_knowledge_graph:
@@ -235,11 +299,22 @@ class RAGSystem:
         # 按实体别名扩展查询，使「QatarEnergy」与「QP」等可互相命中
         query = expand_query_with_synonyms(query)
         query_embedding = self.embedding_model.encode_query(query)
-        raw_results = self.vectordb.search(
-            query_embedding,
-            top_k=top_k * 2 if use_rerank else top_k,
-            source_filter=source_filter,
-        )
+        fetch_k = top_k * 2 if use_rerank else top_k
+
+        if getattr(config, "USE_HYBRID_RETRIEVAL", False) and hasattr(
+            self.vectordb, "bm25_search"
+        ):
+            vec = self.vectordb.search(
+                query_embedding, top_k=fetch_k, source_filter=source_filter
+            )
+            bm25 = self.vectordb.bm25_search(query, top_k=fetch_k, source_filter=source_filter)
+            raw_results = _merge_rrf(
+                vec, bm25, k=getattr(config, "RRF_K", 60), top_n=fetch_k
+            )
+        else:
+            raw_results = self.vectordb.search(
+                query_embedding, top_k=fetch_k, source_filter=source_filter
+            )
 
         if not use_rerank:
             return raw_results[:top_k]
