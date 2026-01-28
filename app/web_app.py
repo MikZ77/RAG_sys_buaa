@@ -131,13 +131,31 @@ def main():
 
     with st.form("qa_form", clear_on_submit=False):
         query = st.text_area("请输入问题", height=120, placeholder="例如：公司在可持续发展上的核心指标？")
-        cols = st.columns(2)
+        cols = st.columns(3)
         top_k = cols[0].slider("Top K 文档", min_value=3, max_value=12, value=config.TOP_K)
         source_filter = cols[1].selectbox(
             "限定年报 / 文件 (可选)",
             options=["不限定"] + source_options,
             index=0,
         )
+        
+        # 添加查询重写和重排序的开关
+        st.divider()
+        st.markdown("**高级选项**")
+        advanced_cols = st.columns(2)
+        use_rewrite = advanced_cols[0].checkbox(
+            "启用查询重写",
+            value=config.ENABLE_GENERATIVE_RAG and bool(
+                config.OPENAI_API_KEY or config.ANTHROPIC_API_KEY or config.CUSTOM_LLM_API_KEY
+            ),
+            help="使用LLM重写查询以优化检索效果。如果遇到搜索不稳定，可以尝试关闭此选项。"
+        )
+        use_rerank = advanced_cols[1].checkbox(
+            "启用重排序",
+            value=True,
+            help="使用重排序模型对检索结果进行重新排序，提高相关性。"
+        )
+        
         submitted = st.form_submit_button("开始检索", type="primary")
 
     if submitted:
@@ -150,16 +168,28 @@ def main():
                 query=query.strip(),
                 top_k=top_k,
                 source_filter=None if source_filter == "不限定" else source_filter,
+                use_rewrite=use_rewrite,
+                use_rerank=use_rerank,
             )
 
         st.success("查询完成！")
+        
+        # 显示使用的配置
+        with st.expander("🔧 本次查询配置", expanded=False):
+            col1, col2 = st.columns(2)
+            col1.metric("查询重写", "启用" if use_rewrite else "禁用")
+            col2.metric("重排序", "启用" if use_rerank else "禁用")
+            st.caption(f"Top K: {top_k} | 来源筛选: {source_filter if source_filter != '不限定' else '无'}")
+        
         st.subheader("答案")
         st.write(result["answer"])
         if result.get("answer_confidence") is not None:
             st.caption(f"LLM信心: {result['answer_confidence']:.2f}")
 
-        st.markdown("**使用的查询链条：**")
-        st.write(" ➡️ ".join(result.get("followup_queries", [])))
+        followup_queries = result.get("followup_queries", [])
+        if followup_queries and len(followup_queries) > 1:
+            st.markdown("**使用的查询链条：**")
+            st.write(" ➡️ ".join(followup_queries))
 
         st.subheader("Top 文档")
         for idx, (doc, score, source) in enumerate(

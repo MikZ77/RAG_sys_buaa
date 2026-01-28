@@ -29,10 +29,12 @@ class QueryRewriter:
                 provider=self.llm_type,
                 model=self._resolve_model_name(),
                 api_key=api_key,
-                max_tokens=400,
+                max_tokens=config.REWRITE_MAX_TOKENS,
                 temperature=0.3,
             )
         self.client = LLMClient(llm_settings)
+        # 保存 max_tokens 以便在调用时使用
+        self.max_tokens = llm_settings.max_tokens or config.REWRITE_MAX_TOKENS
     
     def rewrite(self, query: str, context: Dict = None) -> str:
         """
@@ -56,7 +58,7 @@ class QueryRewriter:
                 {"role": "user", "content": prompt},
             ],
             temperature=0.3,
-            max_tokens=200,
+            max_tokens=self.max_tokens,
         )
         rewritten_query = response["content"].strip()
         
@@ -113,7 +115,7 @@ class QueryRewriter:
                 {"role": "user", "content": prompt},
             ],
             temperature=0.2,
-            max_tokens=200,
+            max_tokens=self.max_tokens,
         )
         new_query = response["content"].strip().strip('"').strip("'")
         

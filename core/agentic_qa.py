@@ -112,14 +112,6 @@ class AgenticQA:
             meta_str = self._format_metadata(metadata)
             block = f"文档 {i} (相似度 {score:.4f}) {meta_str}\n{snippet}\n"
             if len(block) > tokens_budget:
-                # 表格等长 chunk 原逻辑会直接 break 丢弃；改为截断后塞入，至少把表头/前几行送给 LLM
-                if tokens_budget > 200:
-                    take = tokens_budget - 100
-                    trunc = block[:take]
-                    last_n = trunc.rfind("\n")
-                    if last_n > take * 0.5:
-                        trunc = trunc[: last_n + 1]
-                    context_parts.append(trunc + "\n[因上下文长度限制，此处有截断]\n")
                 break
             tokens_budget -= len(block)
             context_parts.append(block)

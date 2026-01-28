@@ -15,20 +15,15 @@ from app.main import RAGSystem
 from document.document_processor import DocumentProcessor
 
 
-def _get_mem_mb():
-    """当前进程常驻内存 MB，仅在 Linux 下可用；无权限或非 Linux 返回 None。"""
-    try:
-        with open("/proc/self/status", "r", encoding="utf-8") as f:
-            for line in f:
-                if line.startswith("VmRSS:"):
-                    return int(line.split()[1]) / 1024  # kB -> MB
-    except Exception:
-        pass
-    return None
-
-
-def index_markdown_file(md_path: str, source_name: str = None):
-    """索引单个markdown文件"""
+def index_markdown_file(md_path: str, source_name: str = None, replace: bool = True):
+    """
+    索引单个markdown文件
+    
+    Args:
+        md_path: markdown文件路径
+        source_name: 来源名称（可选）
+        replace: 是否先删除旧数据再索引（默认True，避免重复）
+    """
     md_path = Path(md_path)
     
     if not md_path.exists():
@@ -36,6 +31,18 @@ def index_markdown_file(md_path: str, source_name: str = None):
         return False
     
     print(f"\n正在处理: {md_path.name}")
+    
+    # 初始化RAG系统（需要先初始化以访问vectordb）
+    rag = RAGSystem()
+    
+    # 如果replace=True，先删除该文件的旧数据
+    if replace:
+        file_path_str = str(md_path.resolve())
+        deleted_count = rag.vectordb.delete_by_file_path(file_path_str)
+        if deleted_count > 0:
+            print(f"  🗑️  删除了 {deleted_count} 个旧文档")
+        else:
+            print(f"  ℹ️  未找到旧数据，将新增")
     
     # 初始化文档处理器
     processor = DocumentProcessor()
@@ -52,24 +59,14 @@ def index_markdown_file(md_path: str, source_name: str = None):
         print(f"  ⚠️  未提取到内容")
         return False
     
-    # 初始化RAG系统
-    rag = RAGSystem()
-    
     # 准备文档和元数据
     documents = [chunk['text'] for chunk in chunks]
     metadata = [chunk.get('metadata', {}) for chunk in chunks]
     
-    # 索引文档（在关键步骤前后打印内存，定位瞬时峰值）
+    # 索引文档
     try:
-        mem_before = _get_mem_mb()
-        mem_s_before = f"{mem_before:.0f}" if mem_before is not None else "N/A"
-        print(f"  [mem: {mem_s_before} MB] 开始索引 {len(documents)} 个 chunk...", flush=True)
-        
         rag.index_documents(documents, metadata=metadata, save=True)
-        
-        mem_after = _get_mem_mb()
-        mem_s_after = f"{mem_after:.0f}" if mem_after is not None else "N/A"
-        print(f"  ✓ 成功索引到向量数据库  [mem: {mem_s_after} MB]", flush=True)
+        print(f"  ✓ 成功索引到向量数据库")
         return True
     except Exception as e:
         print(f"  ❌ 索引失败: {e}")
@@ -100,25 +97,12 @@ def index_markdown_directory(md_dir: str = None, pattern: str = "*.md"):
         return
     
     print(f"找到 {len(md_files)} 个文件\n")
-    mem = _get_mem_mb()
-    mem_s = f"{mem:.0f}" if mem is not None else "N/A"
-    print(f"[mem: {mem_s} MB] 开始索引 (若中途被 kill，可据此判断是否 OOM)\n", flush=True)
-
+    
     success_count = 0
-    for i, md_file in enumerate(md_files):
-        mem = _get_mem_mb()
-        mem_s = f"{mem:.0f}" if mem is not None else "N/A"
-        print(f"[{i + 1}/{len(md_files)}]  [mem: {mem_s} MB] ", end="", flush=True)
-        try:
-            if index_markdown_file(str(md_file)):
-                success_count += 1
-        except MemoryError as e:
-            print(f"\n❌ MemoryError（疑似 OOM）: {e}", flush=True)
-            raise
-        except Exception as e:
-            print(f"\n❌ 未预期异常: {e}", flush=True)
-            raise
-
+    for md_file in md_files:
+        if index_markdown_file(str(md_file)):
+            success_count += 1
+    
     print(f"\n" + "=" * 60)
     print(f"索引完成: {success_count}/{len(md_files)} 个文件成功")
     print("=" * 60)
@@ -133,12 +117,13 @@ def main():
     parser.add_argument('--dir', type=str, help='markdown目录路径（默认: 从 MARKDOWN_INPUT_DIR 或 data/markdown_n 读取）')
     parser.add_argument('--pattern', type=str, default='*.md', help='文件匹配模式（默认: *.md）')
     parser.add_argument('--source', type=str, help='指定来源名称（可选）')
+    parser.add_argument('--no-replace', action='store_true', help='不删除旧数据，直接新增（默认会先删除旧数据）')
     
     args = parser.parse_args()
     
     if args.file:
         # 索引单个文件
-        index_markdown_file(args.file, args.source)
+        index_markdown_file(args.file, args.source, replace=not args.no_replace)
     else:
         # 索引目录
         index_markdown_directory(args.dir, args.pattern)

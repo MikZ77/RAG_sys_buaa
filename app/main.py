@@ -15,60 +15,7 @@ from core.embedding import get_embedding_model
 from core.vectordb import VectorDB
 from core.reranking import create_reranker, SimpleReranker
 from core.query_rewrite import QueryRewriter, SimpleQueryRewriter
-from core.query_expansion import expand_query_with_synonyms
 from core.agentic_qa import AgenticQA, QAResult
-
-
-def _get_mem_mb():
-    """当前进程常驻内存 MB，仅在 Linux 下可用；无权限或非 Linux 返回 None。"""
-    try:
-        with open("/proc/self/status", "r", encoding="utf-8") as f:
-            for line in f:
-                if line.startswith("VmRSS:"):
-                    return int(line.split()[1]) / 1024  # kB -> MB
-    except Exception:
-        pass
-    return None
-
-# 可选组件
-
-
-def _merge_rrf(
-    vec: List[Tuple[str, float, Dict]],
-    bm25: List[Tuple[str, float, Dict]],
-    k: int = 60,
-    top_n: int = 20,
-) -> List[Tuple[str, float, Dict]]:
-    """向量 top-k 与 BM25 top-k 按 RRF 合并去重，返回 (doc, rrf_score, meta) 依 rrf 降序前 top_n。"""
-    # doc_text -> (doc, meta, rrf)
-    acc: Dict[str, tuple] = {}
-
-    for rank, (doc, _, meta) in enumerate(vec, 1):
-        key = (doc or "").strip()
-        if not key:
-            continue
-        rrf = 1.0 / (k + rank)
-        if key not in acc:
-            acc[key] = (doc, meta or {}, rrf)
-        else:
-            _, m, r = acc[key]
-            acc[key] = (doc, m, r + rrf)
-
-    for rank, (doc, _, meta) in enumerate(bm25, 1):
-        key = (doc or "").strip()
-        if not key:
-            continue
-        rrf = 1.0 / (k + rank)
-        if key not in acc:
-            acc[key] = (doc, meta or {}, rrf)
-        else:
-            d, m, r = acc[key]
-            acc[key] = (d, m, r + rrf)
-
-    out = [(d, s, m) for d, m, s in acc.values()]
-    out.sort(key=lambda x: -x[1])
-    return out[:top_n]
-
 
 # 可选组件
 try:
@@ -134,25 +81,13 @@ class RAGSystem:
         print(f"正在索引 {len(documents)} 个文档...")
         
         # 生成向量
-        mem = _get_mem_mb()
-        mem_s = f"{mem:.0f}" if mem is not None else "N/A"
-        print(f"  [mem: {mem_s} MB] 生成 embedding...", flush=True)
         embeddings = self.embedding_model.encode_documents(documents)
         
-        # 添加到向量数据库（可能瞬时峰值）
-        mem = _get_mem_mb()
-        mem_s = f"{mem:.0f}" if mem is not None else "N/A"
-        print(f"  [mem: {mem_s} MB] 写入 Chroma (add_documents)...", flush=True)
+        # 添加到向量数据库
         self.vectordb.add_documents(embeddings, documents, metadata)
         
         if save:
-            mem = _get_mem_mb()
-            mem_s = f"{mem:.0f}" if mem is not None else "N/A"
-            print(f"  [mem: {mem_s} MB] 持久化 (save)...", flush=True)
             self.vectordb.save()
-            mem = _get_mem_mb()
-            mem_s = f"{mem:.0f}" if mem is not None else "N/A"
-            print(f"  [mem: {mem_s} MB] save 完成", flush=True)
         
         # 构建知识图谱（如果启用）
         if build_kg and self.use_knowledge_graph:
@@ -189,13 +124,27 @@ class RAGSystem:
         
         # 查询重写
         if use_rewrite and self.use_llm_components:
-            rewritten_query = self.query_rewriter.rewrite(working_query)
-            print(f"查询重写: {working_query} -> {rewritten_query}")
-            working_query = rewritten_query
+            try:
+                rewritten_query = self.query_rewriter.rewrite(working_query)
+                # 验证重写后的查询：不能为空，不能与原查询完全相同，长度不能太短
+                if (rewritten_query and 
+                    len(rewritten_query.strip()) >= 3 and 
+                    rewritten_query.strip() != working_query.strip() and
+                    len(rewritten_query.strip()) >= len(working_query.strip()) * 0.6):
+                    print(f"查询重写: {working_query} -> {rewritten_query}")
+                    working_query = rewritten_query
+                else:
+                    # 重写无效，使用原查询
+                    if rewritten_query and rewritten_query.strip() != working_query.strip():
+                        print(f"查询重写被跳过（可能改变语义）: {working_query} -> {rewritten_query}")
+            except Exception as e:
+                # 重写出错，使用原查询
+                print(f"查询重写失败，使用原查询: {e}")
         
         return self._retrieve(working_query, top_k, use_rerank, source_filter)
     
-    def answer(self, query: str, top_k: int = config.TOP_K, source_filter: str = None) -> Dict:
+    def answer(self, query: str, top_k: int = config.TOP_K, source_filter: str = None,
+                use_rewrite: bool = None, use_rerank: bool = None) -> Dict:
         """
         回答问题（完整流程）
         
@@ -203,34 +152,48 @@ class RAGSystem:
             query: 用户查询
             top_k: 检索的文档数量
             source_filter: 筛选特定来源的文档（可选）
+            use_rewrite: 是否使用查询重写（None时使用配置默认值）
+            use_rerank: 是否使用重排序（None时使用配置默认值）
             
         Returns:
             包含答案和相关文档的字典
         """
+        # 确定是否使用查询重写和重排序
+        if use_rewrite is None:
+            use_rewrite = self.use_llm_components and config.ENABLE_GENERATIVE_RAG
+        if use_rerank is None:
+            use_rerank = True  # 默认启用重排序
+        
         original_query = query
         # 查询重写：如果启用，尝试优化查询；如果重写失败或结果无效，使用原查询
-        if self.use_llm_components and config.ENABLE_GENERATIVE_RAG:
+        # 注意：查询重写可能会改变语义，导致检索不到之前能检索到的内容
+        # 如果遇到搜索不稳定问题，可以尝试禁用查询重写（设置use_rewrite=False或ENABLE_GENERATIVE_RAG=False）
+        if use_rewrite and self.use_llm_components:
             try:
                 rewritten = self.query_rewriter.rewrite(query)
-                # 验证重写后的查询是否有效（不能为空，不能只是解释性文本）
-                if rewritten and len(rewritten.strip()) >= 3 and rewritten.strip() != query.strip():
-                    # 如果重写后的查询与原查询差异太大，可能丢失了语义，使用原查询
-                    # 简单检查：如果重写后的查询长度小于原查询的50%，可能有问题
-                    if len(rewritten.strip()) >= len(query.strip()) * 0.5:
-                        working_query = rewritten
-                    else:
-                        working_query = query  # 重写后太短，可能丢失信息，使用原查询
+                # 更严格的验证：确保重写后的查询不会丢失关键信息
+                # 1. 不能为空
+                # 2. 长度不能太短（至少是原查询的60%）
+                # 3. 不能与原查询完全相同
+                if (rewritten and 
+                    len(rewritten.strip()) >= 3 and 
+                    rewritten.strip() != query.strip() and
+                    len(rewritten.strip()) >= len(query.strip()) * 0.6):
+                    working_query = rewritten
                 else:
-                    working_query = query  # 重写失败，使用原查询
+                    # 重写无效，使用原查询
+                    working_query = query
             except Exception as e:
                 # 重写出错，使用原查询
+                print(f"查询重写失败，使用原查询: {e}")
                 working_query = query
         else:
             working_query = query
         used_queries = [working_query]
         iteration_results = []
 
-        max_loops = config.GENERATIVE_MAX_LOOPS if config.ENABLE_GENERATIVE_RAG else 1
+        # 只有在启用查询重写时才进行多轮迭代
+        max_loops = config.GENERATIVE_MAX_LOOPS if (use_rewrite and config.ENABLE_GENERATIVE_RAG) else 1
         final_answer = None
         final_docs: List[Tuple[str, float, Dict]] = []
         qa_meta: Optional[QAResult] = None
@@ -239,7 +202,7 @@ class RAGSystem:
             retrieved_docs = self._retrieve(
                 working_query,
                 top_k=top_k,
-                use_rerank=True,
+                use_rerank=use_rerank,
                 source_filter=source_filter,
             )
             iteration_results.append(
@@ -258,25 +221,30 @@ class RAGSystem:
             final_docs = retrieved_docs
             final_answer = qa_meta.answer
 
-            if (
-                not config.ENABLE_GENERATIVE_RAG
-                or qa_meta.answerable
-                or qa_meta.confidence >= config.GENERATIVE_CONFIDENCE_THRESHOLD
-                or iteration == max_loops - 1
-            ):
+            # 判断是否继续迭代
+            should_continue = (
+                use_rewrite and 
+                config.ENABLE_GENERATIVE_RAG and
+                not qa_meta.answerable and
+                qa_meta.confidence < config.GENERATIVE_CONFIDENCE_THRESHOLD and
+                iteration < max_loops - 1
+            )
+            
+            if not should_continue:
                 break
 
-            # 根据LLM反馈生成新的检索查询
-            if qa_meta.followup_query:
-                working_query = qa_meta.followup_query
-            else:
-                working_query = self.query_rewriter.rewrite_with_context(
-                    original_query=original_query,
-                    current_query=working_query,
-                    retrieved_docs=retrieved_docs,
-                    iteration=iteration,
-                )
-            used_queries.append(working_query)
+            # 根据LLM反馈生成新的检索查询（仅在启用查询重写时）
+            if use_rewrite and self.use_llm_components:
+                if qa_meta.followup_query:
+                    working_query = qa_meta.followup_query
+                else:
+                    working_query = self.query_rewriter.rewrite_with_context(
+                        original_query=original_query,
+                        current_query=working_query,
+                        retrieved_docs=retrieved_docs,
+                        iteration=iteration,
+                    )
+                used_queries.append(working_query)
 
         return {
             "query": original_query,
@@ -296,25 +264,15 @@ class RAGSystem:
         use_rerank: bool = True,
         source_filter: Optional[str] = None,
     ) -> List[Tuple[str, float, Dict]]:
-        # 按实体别名扩展查询，使「QatarEnergy」与「QP」等可互相命中
-        query = expand_query_with_synonyms(query)
         query_embedding = self.embedding_model.encode_query(query)
-        fetch_k = top_k * 2 if use_rerank else top_k
-
-        if getattr(config, "USE_HYBRID_RETRIEVAL", False) and hasattr(
-            self.vectordb, "bm25_search"
-        ):
-            vec = self.vectordb.search(
-                query_embedding, top_k=fetch_k, source_filter=source_filter
-            )
-            bm25 = self.vectordb.bm25_search(query, top_k=fetch_k, source_filter=source_filter)
-            raw_results = _merge_rrf(
-                vec, bm25, k=getattr(config, "RRF_K", 60), top_n=fetch_k
-            )
-        else:
-            raw_results = self.vectordb.search(
-                query_embedding, top_k=fetch_k, source_filter=source_filter
-            )
+        # 为了重排序，需要检索更多候选结果
+        # 但即使不使用重排序，也检索更多结果以提高稳定性（vectordb内部会处理）
+        search_top_k = top_k * 2 if use_rerank else top_k
+        raw_results = self.vectordb.search(
+            query_embedding,
+            top_k=search_top_k,
+            source_filter=source_filter,
+        )
 
         if not use_rerank:
             return raw_results[:top_k]
@@ -325,16 +283,72 @@ class RAGSystem:
         documents = [doc for doc, _, _ in raw_results]
         reranked_pairs = self.reranker.rerank(query, documents, top_k=top_k)
 
+        # 创建文档到原始结果的映射（使用前200个字符作为key，处理rerank可能截断的情况）
+        doc_to_result = {}
+        for i, (orig_doc, orig_score, meta) in enumerate(raw_results):
+            # 使用索引作为主要key
+            doc_to_result[i] = (orig_doc, orig_score, meta)
+            # 也使用文档前缀作为key（处理文本匹配）
+            if orig_doc:
+                prefix = orig_doc[:200].strip()
+                if prefix:
+                    doc_to_result[prefix] = (orig_doc, orig_score, meta)
+
         ranked_results: List[Tuple[str, float, Dict]] = []
         for doc, score in reranked_pairs:
-            for orig_doc, _, meta in raw_results:
-                if orig_doc == doc:
-                    ranked_results.append((doc, score, meta))
-                    break
+            matched = None
+            
+            # 方法1: 尝试精确文本匹配
+            if doc in doc_to_result:
+                matched = doc_to_result[doc]
+            else:
+                # 方法2: 尝试前缀匹配
+                doc_prefix = doc[:200].strip() if doc else ""
+                if doc_prefix and doc_prefix in doc_to_result:
+                    matched = doc_to_result[doc_prefix]
+                else:
+                    # 方法3: 在原始结果中查找最相似的文档
+                    best_match_idx = None
+                    best_similarity = 0.7  # 至少70%相似才匹配
+                    
+                    for i, (orig_doc, _, _) in enumerate(raw_results):
+                        if not orig_doc or not doc:
+                            continue
+                        # 计算前100个字符的相似度
+                        orig_snippet = orig_doc[:100].strip()
+                        doc_snippet = doc[:100].strip()
+                        if orig_snippet and doc_snippet:
+                            common = sum(1 for a, b in zip(orig_snippet, doc_snippet) if a == b)
+                            similarity = common / max(len(orig_snippet), len(doc_snippet), 1)
+                            if similarity > best_similarity:
+                                best_similarity = similarity
+                                best_match_idx = i
+                    
+                    if best_match_idx is not None:
+                        matched = doc_to_result[best_match_idx]
+            
+            # 如果匹配成功，添加到结果中
+            if matched:
+                ranked_results.append((matched[0], score, matched[2]))
+            # 如果匹配失败，至少保留原始结果（避免完全丢失）
+            elif not ranked_results and raw_results:
+                # 只在完全没有结果时才添加，避免重复
+                ranked_results.append((raw_results[0][0], score, raw_results[0][2]))
 
+        # 如果rerank后完全没有结果，fallback到原始结果
         if not ranked_results:
             return raw_results[:top_k]
-        return ranked_results[:top_k]
+        
+        # 去重（基于文档内容）
+        seen_docs = set()
+        unique_results = []
+        for doc, score, meta in ranked_results:
+            doc_key = doc[:100] if doc else ""
+            if doc_key not in seen_docs:
+                seen_docs.add(doc_key)
+                unique_results.append((doc, score, meta))
+        
+        return unique_results[:top_k]
 
     @staticmethod
     def _fallback_answer(retrieved_docs: List[Tuple[str, float, Dict]]) -> str:

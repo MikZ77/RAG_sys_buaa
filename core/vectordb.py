@@ -1,11 +1,10 @@
 """
-VectorDB模块：向量数据库，使用 ChromaDB（HNSW 索引）实现持久化检索；
-可选 BM25 稀疏检索，用于与向量结果做混合检索（RRF 合并后 rerank）。
+VectorDB模块：向量数据库，使用 ChromaDB（HNSW 索引）实现持久化检索
 """
 from __future__ import annotations
 
 import os
-import re
+import uuid
 from typing import Dict, List, Tuple
 
 import chromadb
@@ -13,20 +12,6 @@ import numpy as np
 from chromadb.config import Settings
 
 from . import config
-
-try:
-    from rank_bm25 import BM25Okapi
-    _HAS_BM25 = True
-except ImportError:
-    BM25Okapi = None
-    _HAS_BM25 = False
-
-
-def _bm25_tokenize(text: str) -> List[str]:
-    """中文字符单独、英文/数字成词，供 BM25 使用。"""
-    if not (text or "").strip():
-        return []
-    return re.findall(r"[\u4e00-\u9fff]|[a-zA-Z0-9]+", (text or "").lower())
 
 
 class VectorDB:
@@ -50,84 +35,78 @@ class VectorDB:
             name=self.collection_name,
             metadata={"hnsw:space": "cosine"},
         )
+        # 旧实现用自增 doc_{n} 作为 id；在发生 delete 后，count() 会回退，
+        # 再用 doc_{count} 继续 add 会与历史 id 撞车，导致 add 失败或行为异常。
+        # 这里保留字段仅用于兼容，但 add 时不再依赖它。
         self._id_counter = self.collection.count()
-        self._bm25_data = None  # 懒加载：{bm25, documents, metadatas} 或从 pkl 读
-
-    def _bm25_pkl_path(self) -> str:
-        safe = re.sub(r'[^\w\-]', '_', self.collection_name)
-        return os.path.join(self.db_path, f"bm25_{safe}.pkl")
-
-    def _rebuild_bm25(self) -> None:
-        """从 Chroma 全量拉取 (documents, metadatas)，构建 BM25 并落盘。"""
-        if not _HAS_BM25 or BM25Okapi is None:
-            return
+    
+    def delete_by_file_path(self, file_path: str) -> int:
+        """
+        根据文件路径删除所有相关的文档
+        
+        Args:
+            file_path: 文件路径（可以是完整路径或部分路径）
+            
+        Returns:
+            删除的文档数量
+        """
         try:
-            n = self.collection.count()
-            if n == 0:
-                self._bm25_data = None
-                return
-            res = self.collection.get(include=["documents", "metadatas"])
-            docs = res.get("documents") or []
-            metas = res.get("metadatas") or []
-            if not docs:
-                self._bm25_data = None
-                return
-            corpus = [_bm25_tokenize(d) for d in docs]
-            bm = BM25Okapi(corpus)
-            self._bm25_data = {"bm25": bm, "documents": docs, "metadatas": metas}
-            import pickle
-            pkl = self._bm25_pkl_path()
-            with open(pkl, "wb") as f:
-                pickle.dump(self._bm25_data, f)
+            # 获取所有文档的ID和metadata
+            all_data = self.collection.get(include=["metadatas"])
+            ids_to_delete = []
+            
+            file_path_lower = file_path.lower()
+            for i, meta in enumerate(all_data.get("metadatas", [])):
+                if not isinstance(meta, dict):
+                    continue
+                meta_file_path = (meta.get("file_path") or "").lower()
+                if file_path_lower in meta_file_path or meta_file_path in file_path_lower:
+                    # 需要获取对应的ID
+                    all_ids = all_data.get("ids", [])
+                    if i < len(all_ids):
+                        ids_to_delete.append(all_ids[i])
+            
+            if ids_to_delete:
+                self.collection.delete(ids=ids_to_delete)
+                return len(ids_to_delete)
+            return 0
         except Exception as e:
-            self._bm25_data = None
-            import warnings
-            warnings.warn(f"BM25 构建或保存失败: {e}")
-
-    def _ensure_bm25(self) -> bool:
-        """有 BM25 则 True；否则尝试从 pkl 加载或从 Chroma 重建。"""
-        if self._bm25_data is not None:
-            return True
-        if not _HAS_BM25:
-            return False
-        pkl = self._bm25_pkl_path()
-        if os.path.isfile(pkl):
-            try:
-                import pickle
-                with open(pkl, "rb") as f:
-                    self._bm25_data = pickle.load(f)
-                return True
-            except Exception:
-                pass
-        self._rebuild_bm25()
-        return self._bm25_data is not None
-
-    def bm25_search(
-        self, query: str, top_k: int = 5, source_filter: str = None
-    ) -> List[Tuple[str, float, Dict]]:
+            print(f"删除文档时出错: {e}")
+            return 0
+    
+    def delete_by_source(self, source: str) -> int:
         """
-        BM25 稀疏检索，与 search() 同格式：(doc, score, meta)。
-        若未安装 rank_bm25 或索引为空，返回 []。
+        根据source删除所有相关的文档
+        
+        Args:
+            source: 来源名称
+            
+        Returns:
+            删除的文档数量
         """
-        if not _HAS_BM25 or not self._ensure_bm25():
-            return []
-        data = self._bm25_data
-        bm, docs, metas = data["bm25"], data["documents"], data["metadatas"]
-        q_tok = _bm25_tokenize(query)
-        if not q_tok:
-            return []
-        scores = bm.get_scores(q_tok)
-        out: List[Tuple[str, float, Dict]] = []
-        for i, sc in enumerate(scores):
-            if i >= len(docs):
-                break
-            meta = metas[i] if i < len(metas) else {}
-            if source_filter and not self._match_source(meta, source_filter):
-                continue
-            out.append((docs[i], float(sc), meta or {}))
-        out.sort(key=lambda x: -x[1])
-        return out[:top_k]
-
+        try:
+            # 获取所有文档的ID和metadata
+            all_data = self.collection.get(include=["metadatas"])
+            ids_to_delete = []
+            
+            source_lower = source.lower()
+            for i, meta in enumerate(all_data.get("metadatas", [])):
+                if not isinstance(meta, dict):
+                    continue
+                meta_source = (meta.get("source") or "").lower()
+                if source_lower == meta_source:
+                    all_ids = all_data.get("ids", [])
+                    if i < len(all_ids):
+                        ids_to_delete.append(all_ids[i])
+            
+            if ids_to_delete:
+                self.collection.delete(ids=ids_to_delete)
+                return len(ids_to_delete)
+            return 0
+        except Exception as e:
+            print(f"删除文档时出错: {e}")
+            return 0
+        
     def add_documents(self, embeddings: np.ndarray, documents: List[str], metadata: List[Dict] = None):
         """
         添加文档到向量数据库
@@ -139,8 +118,8 @@ class VectorDB:
         """
         embeddings = embeddings.astype("float32")
         total = len(documents)
-        ids = [f"doc_{self._id_counter + i}" for i in range(total)]
-        self._id_counter += total
+        # 使用 UUID 避免在 delete 后出现 id 撞车（Chroma add 要求 id 全局唯一）
+        ids = [uuid.uuid4().hex for _ in range(total)]
 
         metadatas = metadata or [{} for _ in documents]
 
@@ -162,9 +141,7 @@ class VectorDB:
                 documents=batch_docs,
                 metadatas=batch_metas,
             )
-        if _HAS_BM25:
-            self._rebuild_bm25()
-
+    
     def search(self, query_embedding: np.ndarray, top_k: int = 5, 
                source_filter: str = None) -> List[Tuple[str, float, Dict]]:
         """
@@ -179,6 +156,8 @@ class VectorDB:
             结果列表，每个元素为(文档, 相似度分数, 元数据)
         """
         query_embedding = query_embedding.astype("float32").flatten().tolist()
+        # 检索参数：当有source_filter时需要检索更多以应对过滤后的结果不足
+        # 恢复原来的逻辑，避免引入不稳定性
         search_k = top_k * 3 if source_filter else top_k
 
         response = self.collection.query(
@@ -269,17 +248,11 @@ class VectorDB:
 
     @staticmethod
     def _match_source(meta: Dict, source_filter: str) -> bool:
-        if not meta or not source_filter:
-            return bool(meta and source_filter)
+        if not meta:
+            return False
         source = (meta.get("source") or "").lower()
         file_path = (meta.get("file_path") or "").lower()
-        ef = source_filter.lower()
-        # 实体别名：筛选「QatarEnergy」时也命中 source 中含「QP」的文档
-        effective = [ef]
-        for k, v in (getattr(config, "ENTITY_ALIASES", {}) or {}).items():
-            if k and (k.lower() in ef):
-                effective.extend((x or "").lower() for x in (v or []) if x)
-        return any(f in source or f in file_path for f in effective)
+        return source_filter.lower() in source or source_filter.lower() in file_path
 
 
 if __name__ == "__main__":

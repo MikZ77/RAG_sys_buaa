@@ -73,14 +73,12 @@ ZHIPU_RERANK_ENDPOINT = os.environ.get(
 )
 TOP_K = 5
 
-# 混合检索：向量 top-k + BM25 top-k 合并去重后再 rerank。USE_HYBRID_RETRIEVAL=1 开启；RRF 的 k 默认 60
-USE_HYBRID_RETRIEVAL = os.environ.get("USE_HYBRID_RETRIEVAL", "0") != "0"
-RRF_K = int(os.environ.get("RRF_K", "60"))
-
 # Query Rewrite配置
 # 默认使用通过 https://api.gpt.ge 的 Gemini OpenAI兼容接口，模型名参考：
 # https://api-gpt-ge.apifox.cn/210339408e0
 REWRITE_LLM = os.environ.get("REWRITE_LLM", "gemini-2.5-pro")  # 或 "gpt-3.5-turbo", "claude-3-haiku"
+# 查询重写的最大token数，如果未设置 REWRITE_MAX_TOKENS，则使用 MAX_TOKENS（如果设置了），否则默认 400
+# 注意：REWRITE_MAX_TOKENS 的定义在 MAX_TOKENS 之后，见下方
 REWRITE_PROMPT_TEMPLATE = """
 你是一个专业的查询改写助手。请将用户的查询改写为更适合向量检索的形式。
 
@@ -110,9 +108,12 @@ REWRITE_WITH_CONTEXT_TEMPLATE = """
 
 # Agentic Q&A配置
 QA_LLM = os.environ.get("QA_LLM", "gemini-2.5-pro")  # 或 "gpt-4-turbo-preview", "claude-3-opus"
-# 拼给 LLM 的上下文长度上限（按字符计）。表格等长 chunk 超长会被截断后保留前段，不再整段丢弃。表多/长文档建议 .env 设 8000～12000
-MAX_CONTEXT_LENGTH = int(os.environ.get("MAX_CONTEXT_LENGTH", "4000"))
-MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "2000"))
+MAX_CONTEXT_LENGTH = 4000
+MAX_TOKENS = int(os.environ.get("MAX_TOKENS", "2000"))  # 从环境变量读取，支持 .env 文件
+
+# Query Rewrite 的 max_tokens（需要在 MAX_TOKENS 之后定义）
+# 如果未设置 REWRITE_MAX_TOKENS，则使用 MAX_TOKENS，否则默认 400
+REWRITE_MAX_TOKENS = int(os.environ.get("REWRITE_MAX_TOKENS", str(MAX_TOKENS if MAX_TOKENS >= 400 else 400)))
 
 # API配置（支持环境变量和.env文件）
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY", "")
@@ -142,29 +143,4 @@ LOCAL_LLM_LOAD_IN_4BIT = os.environ.get("LOCAL_LLM_LOAD_IN_4BIT", "0") != "0"
 
 # 知识图谱配置
 USE_KNOWLEDGE_GRAPH = os.environ.get("USE_KNOWLEDGE_GRAPH", "0") != "0"
-
-# 实体别名：用于查询扩展与索引增强，使「QatarEnergy」与「QP」等可互相命中
-# 格式 {"显示名/常用名": ["别名1", "别名2"]}，检索与 source 匹配时会双向展开
-# 可通过 ENTITY_ALIASES_JSON 指向 JSON 文件覆盖（格式相同）
-_ENTITY_ALIASES_DEFAULT = {
-    "QatarEnergy": ["QP", "Qatar Petroleum"],
-    "QP": ["QatarEnergy", "Qatar Petroleum"],
-}
-_aliases_path = os.environ.get("ENTITY_ALIASES_JSON", "").strip()
-if _aliases_path and os.path.isfile(_aliases_path):
-    try:
-        import json
-        with open(_aliases_path, "r", encoding="utf-8") as f:
-            ENTITY_ALIASES = json.load(f)
-    except Exception:
-        ENTITY_ALIASES = _ENTITY_ALIASES_DEFAULT
-else:
-    ENTITY_ALIASES = _ENTITY_ALIASES_DEFAULT
-
-# 查询扩展时跳过这些 key：若用户已搜「QP」，不再追加 QatarEnergy 等，避免稀释结果、把原本能命中的 QP 文档挤下去
-# 仅对「QatarEnergy」等长名做扩展、补上 QP；搜 QP 时保持原查询。逗号分隔，如 QUERY_EXPAND_SKIP_KEYS=QP,ABC；置空则不对任何 key 跳过
-_qesk = (os.environ.get("QUERY_EXPAND_SKIP_KEYS") if "QUERY_EXPAND_SKIP_KEYS" in os.environ else None) or "QP"
-QUERY_EXPAND_SKIP_KEYS = frozenset() if not (_qesk or "").strip() else frozenset(
-    k for k in (_qesk or "").split(",") if (k or "").strip()
-) or frozenset({"QP"})
 

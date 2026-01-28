@@ -73,6 +73,17 @@ def load_images_from_pdf(
     Raises:
         TimeoutError: 当转换超时时抛出
     """
+    # Allow overriding render DPI via env var for better chart/table readability.
+    # Example (PowerShell):
+    #   $env:MINERU_PDF_DPI = "300"
+    env_dpi = os.getenv("MINERU_PDF_DPI", "").strip()
+    if env_dpi:
+        try:
+            dpi_i = int(env_dpi)
+            if dpi_i > 0:
+                dpi = dpi_i
+        except Exception:
+            pass
     pdf_doc = pdfium.PdfDocument(pdf_bytes)
     if is_windows_environment():
         # Windows 环境下不使用多进程
@@ -151,6 +162,14 @@ def load_images_from_pdf_core(
     end_page_id=None,
     image_type=ImageType.PIL,  # PIL or BASE64
 ):
+    env_dpi = os.getenv("MINERU_PDF_DPI", "").strip()
+    if env_dpi:
+        try:
+            dpi_i = int(env_dpi)
+            if dpi_i > 0:
+                dpi = dpi_i
+        except Exception:
+            pass
     images_list = []
     pdf_doc = pdfium.PdfDocument(pdf_bytes)
     pdf_page_num = len(pdf_doc)

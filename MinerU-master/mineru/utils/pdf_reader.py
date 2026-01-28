@@ -1,4 +1,5 @@
 # Copyright (c) Opendatalab. All rights reserved.
+import os
 import base64
 from io import BytesIO
 
@@ -7,11 +8,27 @@ from PIL import Image
 from pypdfium2 import PdfBitmap, PdfDocument, PdfPage
 
 
+def _get_int_env(name: str, default: int) -> int:
+    """Read positive int env var; fall back to default."""
+    v = os.getenv(name, "").strip()
+    if not v:
+        return default
+    try:
+        n = int(v)
+        return n if n > 0 else default
+    except Exception:
+        return default
+
+
 def page_to_image(
     page: PdfPage,
     dpi: int = 200,
     max_width_or_height: int = 3500,  # changed from 4500 to 3500
 ) -> (Image.Image, float):
+    # NOTE:
+    # Large charts/figures may become unreadable if the rendered page is downscaled too aggressively.
+    # You can raise this cap via env var, e.g. MINERU_PDF_MAX_WIDTH_OR_HEIGHT=6000
+    max_width_or_height = _get_int_env("MINERU_PDF_MAX_WIDTH_OR_HEIGHT", max_width_or_height)
     scale = dpi / 72
 
     long_side_length = max(*page.get_size())

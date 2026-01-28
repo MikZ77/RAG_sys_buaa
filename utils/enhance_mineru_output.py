@@ -123,7 +123,8 @@ def analyze_image_with_vision_model(
                     ]
                 }
             ],
-            "max_tokens": 2000,
+            # 可通过环境变量调整，避免大图表/长表格输出被截断
+            "max_tokens": _safe_int_env("MINERU_ENHANCE_MAX_TOKENS", 2000),
             "temperature": 0.3
         }
         
@@ -136,6 +137,57 @@ def analyze_image_with_vision_model(
     except Exception as e:
         print(f"  ⚠️  图片分析失败: {e}")
         return ""
+
+
+def _safe_int_env(name: str, default: int) -> int:
+    v = os.environ.get(name, "").strip()
+    if not v:
+        return default
+    try:
+        n = int(v)
+        return n if n > 0 else default
+    except Exception:
+        return default
+
+
+def _extract_fenced_block(text: str, fence_lang: str) -> str:
+    """
+    提取 ```lang ... ``` 代码块内容（若不存在则返回空字符串）
+    """
+    if not text:
+        return ""
+    pattern = rf"```{re.escape(fence_lang)}\s*\n(.*?)\n```"
+    m = re.search(pattern, text, flags=re.DOTALL | re.IGNORECASE)
+    return (m.group(1).strip() if m else "")
+
+
+def _tsv_to_markdown(rows: List[List[str]]) -> str:
+    if not rows:
+        return ""
+    # 规范化列数：按最大列数补齐
+    col_n = max(len(r) for r in rows)
+    norm = []
+    for r in rows:
+        r2 = (r + [""] * (col_n - len(r)))[:col_n]
+        norm.append([c.replace("\n", " ").strip() for c in r2])
+
+    header = norm[0]
+    body = norm[1:] if len(norm) > 1 else []
+
+    def esc(cell: str) -> str:
+        return cell.replace("|", "\\|")
+
+    lines = []
+    lines.append("| " + " | ".join(esc(c) for c in header) + " |")
+    lines.append("| " + " | ".join(":---:" if i > 0 else ":---" for i in range(col_n)) + " |")
+    for r in body:
+        lines.append("| " + " | ".join(esc(c) for c in r) + " |")
+    return "\n".join(lines)
+
+
+def _parse_tsv(tsv: str) -> List[List[str]]:
+    lines = [ln.strip("\r") for ln in (tsv or "").splitlines() if ln.strip()]
+    return [ln.split("\t") for ln in lines]
 
 
 def extract_table_from_image(
@@ -154,23 +206,48 @@ def extract_table_from_image(
     Returns:
         提取的表格内容（Markdown格式）
     """
-    prompt = """请仔细分析这张图片中的表格，提取所有表格内容。
+    prompt = """请仔细分析这张图片中的表格，提取所有表格内容并输出为 TSV（用制表符分隔），以便我能稳定地转换成 Markdown 表格。
 
 要求：
 1. 识别表格的所有行和列
 2. 保持表格的结构和层次关系
 3. 提取所有文本内容，包括数字、单位、符号等
-4. 以Markdown表格格式输出
+4. 先输出一个 TSV：每一行代表表格一行；单元格之间用 **Tab** 分隔（\\t）；不要在单元格内使用 Tab
 5. 如果表格有标题或说明，请在表格前添加
 
-输出格式示例：
+输出格式示例（必须包含 tsv 代码块）：
 ## 表格标题（如果有）
 
-| 列1 | 列2 | 列3 |
-|-----|-----|-----|
-| 数据1 | 数据2 | 数据3 |
+```tsv
+列1\t列2\t列3
+数据1\t数据2\t数据3
+```
+
+注意：
+- 空单元格请留空（两个 Tab 之间为空）
+- 数字中的逗号/括号保留原样
+- 不要省略任何列（哪怕整列为空也要保留占位）
 """
-    return analyze_image_with_vision_model(openai_client, image_path, prompt, model)
+    retries = _safe_int_env("MINERU_ENHANCE_TABLE_RETRIES", 1)
+    raw = analyze_image_with_vision_model(openai_client, image_path, prompt, model)
+    tsv = _extract_fenced_block(raw, "tsv")
+    if tsv:
+        rows = _parse_tsv(tsv)
+        md = _tsv_to_markdown(rows)
+        if md:
+            return md
+    # 可选：明显不合格时重试一次（比如模型没输出 tsv）
+    if retries > 0:
+        retry_prompt = prompt + "\n\n你刚才没有按要求输出 ```tsv``` 代码块。请严格按格式重新输出（只要标题+tsv 代码块即可）。"
+        raw2 = analyze_image_with_vision_model(openai_client, image_path, retry_prompt, model)
+        tsv2 = _extract_fenced_block(raw2, "tsv")
+        if tsv2:
+            rows2 = _parse_tsv(tsv2)
+            md2 = _tsv_to_markdown(rows2)
+            if md2:
+                return md2
+    # 兜底：如果模型没按要求给 tsv，就返回原始文本（后续仍会插入 md 里，便于人工修）
+    return raw.strip()
 
 
 def describe_image_content(
@@ -189,25 +266,60 @@ def describe_image_content(
     Returns:
         图片内容描述
     """
-    prompt = """请仔细分析这张图片，提供详细的文字描述。
+    prompt = """请仔细分析这张图片，并用 Markdown 输出“可检索、可复述”的解析结果。
 
 要求：
-1. 描述图片中的主要内容、对象、场景
-2. 识别图片中的文字（如果有）
-3. 描述图片的布局、结构
-4. 如果是图表，描述图表类型、数据趋势、关键数值
-5. 如果是示意图，描述其含义和作用
+1. 先用 1-2 句概括图片是什么（图表/流程图/示意图/照片等）
+2. 尽可能识别图片中的关键文字（标题、图例、轴标签、单位、注释）
+3. 如果是图表（折线/柱状/饼图等）：
+   - 给出图表类型
+   - 写明横轴/纵轴含义与单位
+   - 总结趋势与对比（上升/下降/拐点/最大最小/异常点）
+   - 尽量列出 3-8 个关键数值（若能明确读到）
+4. 如果不是图表，也请描述其结构、要点与含义
+5. 仅输出 Markdown（允许列表/小标题），不要输出无关解释
 6. 用中文输出，语言简洁准确
 
 请提供详细的描述："""
     return analyze_image_with_vision_model(openai_client, image_path, prompt, model)
 
 
+def _should_force_describe_image(image_item: Dict, image_path: Path, force_images: bool) -> bool:
+    """
+    MinerU 往往会给图片填一个 caption（比如 "Fig. 3 ..."），但这对图表类内容通常不够。
+    这里做一个启发式判断：caption 太短/过于模板化/图片较大时，仍然走视觉模型生成可检索描述。
+    """
+    if force_images:
+        return True
+
+    caps = image_item.get("image_caption") or []
+    caption = " ".join([c for c in caps if isinstance(c, str)]).strip()
+    if not caption:
+        return True
+
+    if len(caption) < 30:
+        return True
+    if re.match(r"^\s*(fig(\.|ure)?|figure)\b", caption, flags=re.IGNORECASE):
+        return True
+    if re.match(r"^\s*图\s*\d+", caption):
+        return True
+
+    try:
+        # 大图表往往更需要“看图说话”
+        if image_path.exists() and image_path.stat().st_size >= 2_000_000:  # >= 2MB
+            return True
+    except Exception:
+        pass
+
+    return False
+
+
 def enhance_mineru_markdown(
     markdown_dir: Path,
     enhance_images: bool = True,
     enhance_tables: bool = True,
-    model: str = None
+    model: str = None,
+    force_images: bool = False,
 ) -> bool:
     """
     增强MinerU输出的markdown文件
@@ -286,9 +398,9 @@ def enhance_mineru_markdown(
             
             print(f"  [{idx}/{len(images)}] 处理图片: {img_path.name}")
             
-            # 检查是否已有描述
-            if image_item.get('image_caption') and len(image_item['image_caption']) > 0:
-                print(f"    ⏭️  已有描述，跳过")
+            # MinerU 的 image_caption 往往只是 "Fig. x ..."，对大图表不够；必要时强制重新描述
+            if not _should_force_describe_image(image_item, img_path, force_images):
+                print(f"    ⏭️  已有描述且较完整，跳过")
                 continue
             
             # 使用视觉模型描述图片
@@ -298,10 +410,15 @@ def enhance_mineru_markdown(
                 # 更新content_list中的描述
                 image_item['image_caption'] = [description]
                 
-                # 在markdown中替换图片标记
-                # 查找对应的图片标记：![](images/xxx.jpg)
-                img_markdown_pattern = re.escape(f"![]({image_item['img_path']})")
-                replacement = f"![{description[:100]}]({image_item['img_path']})"
+                # 在 markdown 中注入“完整描述块”，避免只放在 alt 文本里被截断（不利于检索）
+                # 兼容两种情况：![](path) 或 ![alt](path)
+                md_img_path = image_item["img_path"]
+                img_markdown_pattern = rf"!\[[^\]]*\]\({re.escape(md_img_path)}\)"
+                short_alt = re.sub(r"\s+", " ", description.strip())[:100]
+                replacement = (
+                    f"![{short_alt}]({md_img_path})"
+                    f"\n\n**图片解析**：\n{description.strip()}\n"
+                )
                 md_content = re.sub(img_markdown_pattern, replacement, md_content, count=1)
                 
                 print(f"    ✓ 已生成描述: {description[:80]}...")
@@ -421,6 +538,11 @@ def main():
         help='不处理图片'
     )
     parser.add_argument(
+        '--force-images',
+        action='store_true',
+        help='强制对所有图片做视觉描述（即使MinerU已有image_caption）'
+    )
+    parser.add_argument(
         '--no-tables',
         action='store_true',
         help='不处理表格'
@@ -432,7 +554,8 @@ def main():
         markdown_dir=Path(args.dir),
         enhance_images=not args.no_images,
         enhance_tables=not args.no_tables,
-        model=args.model
+        model=args.model,
+        force_images=args.force_images
     )
     
     if success:
