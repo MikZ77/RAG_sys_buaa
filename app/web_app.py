@@ -73,10 +73,52 @@ def get_source_choices() -> List[str]:
     return sorted(sources)
 
 
+def get_model_info():
+    """
+    获取当前使用的模型信息
+    """
+    # Embedding模型
+    if config.EMBEDDING_BACKEND.lower() == "custom":
+        embedding_model = config.CUSTOM_EMBEDDING_MODEL
+    else:
+        embedding_model = config.EMBEDDING_MODEL
+    
+    # Reranking模型
+    rerank_backend = config.RERANK_BACKEND.lower()
+    if rerank_backend == "qwen":
+        rerank_model = config.QWEN_RERANK_MODEL
+    elif rerank_backend == "zhipu":
+        rerank_model = config.ZHIPU_RERANK_MODEL
+    elif rerank_backend == "simple":
+        rerank_model = "不使用（SimpleReranker）"
+    else:  # huggingface
+        rerank_model = config.RERANK_MODEL
+    
+    # Rewrite模型
+    if config.LLM_PROVIDER.lower() == "custom":
+        rewrite_model = config.CUSTOM_REWRITE_MODEL or config.REWRITE_LLM
+    else:
+        rewrite_model = config.REWRITE_LLM
+    
+    return {
+        "embedding": embedding_model,
+        "reranking": rerank_model,
+        "rewrite": rewrite_model,
+    }
+
+
 def render_sidebar(ground_truth: pd.DataFrame | None):
     st.sidebar.title("🗂 年报数据")
     st.sidebar.write(f"Markdown 路径: `{config.MARKDOWN_INPUT_DIR}`")
     st.sidebar.write(f"向量数据库: `{config.VECTOR_DB_PATH}`")
+    st.sidebar.divider()
+    
+    # 显示模型信息
+    st.sidebar.subheader("🤖 当前使用的模型")
+    model_info = get_model_info()
+    st.sidebar.markdown(f"**Embedding:** `{model_info['embedding']}`")
+    st.sidebar.markdown(f"**Reranking:** `{model_info['reranking']}`")
+    st.sidebar.markdown(f"**Rewrite:** `{model_info['rewrite']}`")
     st.sidebar.divider()
 
     if ground_truth is not None:
